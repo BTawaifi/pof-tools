@@ -12,6 +12,10 @@ HlP forums: https://www.hard-light.net/forums/index.php?topic=98096.0
 
 This comes with the rust crate 'pof' which handles reading/writing pof files and extracting all of the info into native rust data structures if you want to make a program that interacts with pof files but doesn't need any of the GUI stuff.
 
+## Skeletal ship authoring
+
+See the [Blender-to-POF workflow](SKELETAL_AUTHORING.md) for SKIN export, scripted clips, and custom bone-local collision proxies.
+
 ## For Debian/Ubuntu users:
 
 You might have to install these libraries if you want to compile the program.

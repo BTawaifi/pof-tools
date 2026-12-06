@@ -1761,22 +1761,31 @@ impl PofToolsGui {
                     ui.separator();
                     ui.heading("Collision Proxy");
                     if is_collision {
-                        let mut shape = CollisionShape::detect(&self.model.submodels[id].bsp_data);
-                        let previous_shape = shape;
-                        egui::ComboBox::from_label("Shape").selected_text(format!("{shape:?}")).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut shape, CollisionShape::Box, "Box");
-                            ui.selectable_value(&mut shape, CollisionShape::Cylinder, "Cylinder");
-                        });
-                        let bbox = self.model.submodels[id].bbox;
-                        let mut dimensions = Vec3d::new(bbox.x_width().abs(), bbox.y_height().abs(), bbox.z_length().abs());
-                        let mut changed = shape != previous_shape;
-                        ui.horizontal(|ui| {
-                            ui.label(if shape == CollisionShape::Box { "Size X/Y/Z:" } else { "Diameter X/Y, height Z:" });
-                            changed |= ui.add(DragValue::new(&mut dimensions.x).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
-                            changed |= ui.add(DragValue::new(&mut dimensions.y).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
-                            changed |= ui.add(DragValue::new(&mut dimensions.z).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
-                        });
-                        if changed { collision_action = Some(CollisionAction::Replace { id, shape, dimensions }); }
+                        let is_custom = pof::properties_get_field(
+                            &self.model.submodels[id].properties,
+                            "$pof_tools_custom_proxy",
+                        ).is_some();
+                        if is_custom {
+                            ui.label("Shape: Custom OBJ");
+                            ui.label(RichText::new("Edit the geometry in your modeler and re-import it. Offset and parent can be changed here.").weak());
+                        } else {
+                            let mut shape = CollisionShape::detect(&self.model.submodels[id].bsp_data);
+                            let previous_shape = shape;
+                            egui::ComboBox::from_label("Shape").selected_text(format!("{shape:?}")).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut shape, CollisionShape::Box, "Box");
+                                ui.selectable_value(&mut shape, CollisionShape::Cylinder, "Cylinder");
+                            });
+                            let bbox = self.model.submodels[id].bbox;
+                            let mut dimensions = Vec3d::new(bbox.x_width().abs(), bbox.y_height().abs(), bbox.z_length().abs());
+                            let mut changed = shape != previous_shape;
+                            ui.horizontal(|ui| {
+                                ui.label(if shape == CollisionShape::Box { "Size X/Y/Z:" } else { "Diameter X/Y, height Z:" });
+                                changed |= ui.add(DragValue::new(&mut dimensions.x).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
+                                changed |= ui.add(DragValue::new(&mut dimensions.y).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
+                                changed |= ui.add(DragValue::new(&mut dimensions.z).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
+                            });
+                            if changed { collision_action = Some(CollisionAction::Replace { id, shape, dimensions }); }
+                        }
                         ui.label(RichText::new("Move with Offset. Parent to a bone to follow it, or to detail0 for model-space placement. Remove with Actions… → Delete, then File → Save.").weak());
 
                         ui.separator();
@@ -1791,8 +1800,14 @@ impl PofToolsGui {
                         ).changed() {
                             self.model.recheck_warnings(One(Warning::SubmodelNameTooLong(id)));
                             self.model.recheck_errors(One(Error::UnnamedSubmodel(id)));
-                            self.model.recheck_errors(One(Error::DuplicateSubmodelName(old_name)));
                             let new_name = self.model.submodels[id].name.clone();
+                            for bay in 0..self.model.docking_bays.len() {
+                                let parent = pof::properties_get_field(&self.model.docking_bays[bay].properties, "$parent_submodel");
+                                if parent == Some(old_name.as_str()) || parent == Some(new_name.as_str()) {
+                                    self.model.recheck_warnings(One(Warning::InvalidDockParentSubmodel(bay)));
+                                }
+                            }
+                            self.model.recheck_errors(One(Error::DuplicateSubmodelName(old_name)));
                             self.model.recheck_errors(One(Error::DuplicateSubmodelName(new_name)));
                             self.model.recalc_semantic_name_links();
                         }
