@@ -14,6 +14,7 @@ use std::{
 use winit::window::Window;
 
 use eframe::egui::{self, Button, TextStyle, Ui};
+use nalgebra_glm::TMat4;
 use pof::SubmodelId;
 
 use crate::{
@@ -81,6 +82,23 @@ impl TreeValue {
             _ => None,
         }
     }
+    /// whether this tree value has an editable position (i.e. `get_position_ref` returns Some)
+    pub fn has_position(&self) -> bool {
+        matches!(
+            *self,
+            TreeValue::Weapons(WeaponTreeValue::PriBankPoint(..))
+                | TreeValue::Weapons(WeaponTreeValue::SecBankPoint(..))
+                | TreeValue::DockingBays(DockingTreeValue::Bay(_))
+                | TreeValue::Thrusters(ThrusterTreeValue::BankPoint(..))
+                | TreeValue::Glows(GlowTreeValue::BankPoint(..))
+                | TreeValue::SpecialPoints(SpecialPointTreeValue::Point(_))
+                | TreeValue::Turrets(TurretTreeValue::TurretPoint(..))
+                | TreeValue::Paths(PathTreeValue::PathPoint(..))
+                | TreeValue::EyePoints(EyeTreeValue::EyePoint(_))
+                | TreeValue::VisualCenter
+        )
+    }
+
     // pub fn get_direction_ref<'a>(&self, model: &'a mut Model) -> Option<&'a mut NormalVec3> {
     //     match *self {
     //         TreeValue::Weapons(WeaponTreeValue::PriBankPoint(i, j)) => Some(&mut model.primary_weps[i][j].normal),
@@ -492,6 +510,42 @@ pub enum DragAxis {
     XY,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum GizmoMode {
+    Translate,
+    Rotate,
+    Scale,
+}
+
+/// what the transform gizmo is acting on: a submodel (full translate/rotate/scale) or any
+/// point-like tree value with a position (translate only)
+#[derive(Copy, Clone, PartialEq)]
+pub enum GizmoTarget {
+    Submodel(SubmodelId),
+    Point(TreeValue),
+}
+
+/// state of an in-progress gizmo handle drag
+pub struct GizmoDrag {
+    pub mode: GizmoMode,
+    pub target: GizmoTarget,
+    /// world-space axis, frozen at drag start
+    pub axis: usize,
+    pub axis_vec: Vec3d,
+    /// gizmo center, frozen at drag start
+    pub center: Vec3d,
+    /// translate/scale: the axis-line parameter at drag start
+    pub start_param: f32,
+    /// translate: last applied axis-line parameter; scale: last applied total factor
+    pub last_param: f32,
+    /// rotate: last hit direction from center, in the rotation plane
+    pub last_vec: Vec3d,
+    /// total translation applied so far (translate mode)
+    pub accum_offset: Vec3d,
+    /// total world-space linear transform applied so far (rotate/scale modes)
+    pub accum_mat: TMat4<f32>,
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) enum DisplayMode {
     Wireframe,
@@ -511,6 +565,7 @@ pub struct UiState {
     pub last_selected_smodel: Option<SubmodelId>,
     pub properties_panel: PropertiesPanel,
     pub import_window: ImportWindow,
+    pub load_error: Option<String>,
     pub display_radius: bool,
     pub display_bbox: bool,
     pub display_origin: bool,
@@ -534,6 +589,8 @@ pub(crate) struct PofToolsGui {
     pub always_show_bbox: bool,
     pub always_show_radius: bool,
     pub always_show_offset: bool,
+    pub show_collision_proxies: bool,
+    pub show_bones: bool,
 
     pub dock_demo_img: egui::TextureHandle,
 
@@ -551,12 +608,20 @@ pub(crate) struct PofToolsGui {
     pub drag_start: Vec3d,
     pub drag_axis: DragAxis,
 
+    pub gizmo_mode: Option<GizmoMode>,
+    pub gizmo_local: bool,
+    pub gizmo_hover_axis: Option<usize>,
+    pub gizmo_drag: Option<GizmoDrag>,
+    pub click_select: bool,
+
     pub graphics: Graphics,
     pub buffer_textures: HashMap<TextureId, SrgbTexture2d>, // map of tex ids to actual textures
     pub buffer_shield: Option<GlBufferedShield>,            // the shield, similar to the above
     pub buffer_insignias: Vec<GlBufferedInsignia>,          // the insignias, similar to the above
     pub lollipops: Vec<GlLollipops>, // the current set of lollipops being being drawn, grouped by color, and recalculated with viewport_3d_dirty above
     pub arrowheads: Vec<GlArrowhead>, // The arrowheads to draw
+    pub skin_preview: Option<crate::SkinPreviewState>,
+    pub rigged_import: crate::RiggedImportState,
 }
 impl std::ops::Deref for PofToolsGui {
     type Target = UiState;
@@ -588,6 +653,8 @@ impl PofToolsGui {
             always_show_bbox: false,
             always_show_offset: false,
             always_show_radius: false,
+            show_collision_proxies: false,
+            show_bones: false,
             glow_point_simulation: Default::default(),
             dock_demo_img: {
                 ctx.load_texture(
@@ -612,17 +679,39 @@ impl PofToolsGui {
             buffer_insignias: Default::default(),
             lollipops: Default::default(),
             arrowheads: Default::default(),
+            skin_preview: None,
+            rigged_import: Default::default(),
             hover_lollipop: None,
             drag_lollipop: None,
             drag_start: Vec3d::ZERO,
             drag_axis: DragAxis::YZ,
             actually_dragging: false,
+            gizmo_mode: None,
+            gizmo_local: false,
+            gizmo_hover_axis: None,
+            gizmo_drag: None,
+            click_select: true,
             graphics: Graphics::init(display),
         }
     }
 
     fn tree_selectable_item(&mut self, ui: &mut Ui, name: &str, selection: TreeValue) {
         self.ui_state.tree_selectable_item(&self.model, ui, name, selection);
+    }
+
+    /// what the transform gizmo may act on: an exact submodel selection, or any selected
+    /// point-like value (weapon/thruster/glow/special/turret/path/eye points, docking bays,
+    /// the visual center). Unavailable while the skin preview is active (its transforms
+    /// multiply on top of the staged matrices, so edits would be misleading)
+    pub fn gizmo_target(&self) -> Option<GizmoTarget> {
+        if self.skin_preview.as_ref().is_some_and(|preview| preview.enabled) {
+            return None;
+        }
+        match self.ui_state.tree_view_selection {
+            TreeValue::Submodels(SubmodelTreeValue::Submodel(id)) => Some(GizmoTarget::Submodel(id)),
+            tree_val if tree_val.has_position() => Some(GizmoTarget::Point(tree_val)),
+            _ => None,
+        }
     }
 }
 
@@ -856,6 +945,7 @@ impl PofToolsGui {
     // The big top-level function for drawing and interacting with all of the UI
     // ====================================================
     pub fn show_ui(&mut self, ctx: &egui::Context, window: &Window, display: &Display<WindowSurface>, undo_history: &mut undo::History<UndoAction>) {
+        let mut skin_view_changed = false;
         egui::TopBottomPanel::top("menu").default_height(33.0).min_height(33.0).show(ctx, |ui| {
             Ui::add_space(ui, 6.0);
             ui.horizontal(|ui| {
@@ -875,9 +965,13 @@ impl PofToolsGui {
                     {
                         self.model.clean_up();
 
-                        let new_filename = PofToolsGui::save_model(&self.model);
-                        if let Some(filename) = new_filename {
-                            window.set_title(&format!("Pof Tools v{} - {}", POF_TOOLS_VERSION, filename));
+                        match PofToolsGui::save_model(&self.model) {
+                            Ok(Some(filename)) => {
+                                window.set_title(&format!("Pof Tools v{} - {}", POF_TOOLS_VERSION, filename));
+                                self.ui_state.load_error = None;
+                            }
+                            Ok(None) => {}
+                            Err(error) => self.ui_state.load_error = Some(format!("Save failed: {error}")),
                         }
                         ui.close_menu();
                     }
@@ -886,7 +980,15 @@ impl PofToolsGui {
                         self.ui_state.import_window.open = !self.ui_state.import_window.open;
                         ui.close_menu();
                     }
+
+                    if ui.button("Import Rigged Model").clicked() {
+                        self.rigged_import.open = true;
+                        ui.close_menu();
+                    }
                 });
+
+                self.show_rigged_import_window(ctx);
+                self.show_skin_preview_window(ctx);
 
                 if self.ui_state.show_import_window(&self.model, ctx) {
                     self.merge_import_model();
@@ -896,6 +998,13 @@ impl PofToolsGui {
                 }
 
                 ui.menu_button("View", |ui| {
+                    if let Some(preview) = &mut self.skin_preview {
+                        if ui.button("Skin Preview Controls…").clicked() {
+                            preview.open = true;
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
                     if ui.button(if self.camera_orthographic { "Perspective" } else { "Orthographic" }).clicked() {
                         self.camera_orthographic = !self.camera_orthographic;
                         ui.close_menu();
@@ -1009,6 +1118,65 @@ impl PofToolsGui {
                     }
                 });
 
+                let toggle_icon = |ui: &mut Ui, enabled, icon, hover| {
+                    ui.selectable_label(enabled, RichText::new(icon).text_style(TextStyle::Heading)).on_hover_text(hover).clicked()
+                };
+                if let Some(preview) = &mut self.skin_preview {
+                    if toggle_icon(ui, preview.enabled, "♙", "Skinning Preview") {
+                        preview.enabled = !preview.enabled;
+                        skin_view_changed = true;
+                    }
+                }
+                if toggle_icon(ui, self.show_bones, "o-o", "Bones") {
+                    self.show_bones = !self.show_bones;
+                    self.ui_state.viewport_3d_dirty = true;
+                }
+                if toggle_icon(ui, self.show_collision_proxies, "▧", "Collision Proxies") {
+                    self.show_collision_proxies = !self.show_collision_proxies;
+                    self.ui_state.viewport_3d_dirty = true;
+                }
+                if toggle_icon(ui, self.click_select, "⌖", "Click to Select") {
+                    self.click_select = !self.click_select;
+                }
+
+                ui.separator();
+
+                // transform gizmo mode buttons; move works on submodels and points, rotate/scale on submodels only
+                let gizmo_target = self.gizmo_target();
+                let gizmo_ok = gizmo_target.is_some();
+                let gizmo_submodel_ok = matches!(gizmo_target, Some(GizmoTarget::Submodel(_)));
+                for (mode, label, hover_text, enabled) in [
+                    (GizmoMode::Translate, "G", "Move gizmo (G)", gizmo_ok),
+                    (GizmoMode::Rotate, "R", "Rotate gizmo (R) — submodels only", gizmo_submodel_ok),
+                    (GizmoMode::Scale, "S", "Scale gizmo (S) — submodels only", gizmo_submodel_ok),
+                ] {
+                    ui.scope(|ui| {
+                        if self.gizmo_mode == Some(mode) && enabled {
+                            ui.visuals_mut().widgets.inactive.bg_stroke = ui.visuals().widgets.hovered.bg_stroke;
+                        }
+                        if ui
+                            .add_enabled(enabled, Button::new(RichText::new(label).text_style(TextStyle::Button)))
+                            .on_hover_text(hover_text)
+                            .on_disabled_hover_text(
+                                "Select a submodel or a point (weapon, thruster, glow, path…) to use the transform gizmo (unavailable while the skin preview is active)",
+                            )
+                            .clicked()
+                        {
+                            self.gizmo_mode = if self.gizmo_mode == Some(mode) { None } else { Some(mode) };
+                        }
+                    });
+                }
+                if ui
+                    .add_enabled(gizmo_ok && self.gizmo_mode.is_some(), Button::new(if self.gizmo_local { "Local" } else { "World" }))
+                    .on_hover_text(
+                        "Gizmo axis basis. World: the model's axes. Local: this submodel's accumulated staged rotation (scale removed). \
+                         POF submodel hierarchy stores translations only, so Local matches World until you stage a rotation on this submodel.",
+                    )
+                    .clicked()
+                {
+                    self.gizmo_local = !self.gizmo_local;
+                }
+
                 ui.add_space(ui.available_width() - ui.spacing().interact_size.x / 2.0);
 
                 if self.model_loading_thread.is_some() || self.texture_loading_thread.is_some() {
@@ -1016,6 +1184,13 @@ impl PofToolsGui {
                 }
             });
         });
+        if skin_view_changed {
+            if let Some(preview) = &mut self.skin_preview {
+                if !preview.enabled { preview.playing = false; }
+            }
+            self.update_skin_preview_buffers();
+            self.ui_state.viewport_3d_dirty = true;
+        }
         egui::TopBottomPanel::bottom("info bar")
             .resizable(true)
             .default_height(22.0)
@@ -1025,6 +1200,9 @@ impl PofToolsGui {
                     .auto_shrink([false, false])
                     .min_scrolled_height(10.0)
                     .show(ui, |ui| {
+                        if let Some(error) = &self.load_error {
+                            ui.colored_label(ERROR_RED, format!("⊗ {error}"));
+                        }
                         let mut new_tree_val = None;
                         let mut first_warning = true;
                         for error in &self.model.errors {

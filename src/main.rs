@@ -12,9 +12,10 @@ extern crate simplelog;
 use crate::{
     primitives::OCTAHEDRON_VERTS,
     ui::{
-        DisplayMode, DockingTreeValue, DragAxis, EyeTreeValue, GlowTreeValue, InsigniaTreeValue, PathTreeValue, SpecialPointTreeValue,
-        SubmodelTreeValue, TextureTreeValue, ThrusterTreeValue, TurretTreeValue, UndoAction, WeaponTreeValue,
+        DisplayMode, DockingTreeValue, DragAxis, EyeTreeValue, GizmoDrag, GizmoMode, GizmoTarget, GlowTreeValue, InsigniaTreeValue, PathTreeValue,
+        SpecialPointTreeValue, SubmodelTreeValue, TextureTreeValue, ThrusterTreeValue, TurretTreeValue, UndoAction, WeaponTreeValue,
     },
+    ui_properties_panel::transform_submodel,
 };
 use eframe::egui::PointerButton;
 use egui::{Color32, RichText, TextEdit, ViewportId};
@@ -22,8 +23,8 @@ use glium::{glutin::surface::WindowSurface, texture::SrgbTexture2d, BlendingFunc
 use glm::{Mat4x4, TMat4};
 use native_dialog::FileDialog;
 use pof::{
-    properties_get_field, BspData, Insignia, NameLink, NormalId, NormalVec3, Parser, PolyVertex, Polygon, Set, ShieldData, Submodel, SubmodelId,
-    SubmodelVec, TextureId, Vec3d, VertexId,
+    properties_get_field, AnimationClip, BspData, CollisionShape, Insignia, NameLink, NormalId, NormalVec3, Parser, PolyVertex, Polygon, Set,
+    ShieldData, SkinPreview, Submodel, SubmodelId, SubmodelVec, TextureId, Vec3d, VertexId,
 };
 use simplelog::*;
 use std::{
@@ -34,7 +35,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
     sync::mpsc::{Receiver, TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ui::{PofToolsGui, TreeValue};
 use winit::window::Window;
@@ -212,6 +213,8 @@ impl GlBufferedInsignia {
 struct GlMeshBuilder {
     vertices: Vec<Vertex>,
     normals: Vec<Normal>,
+    source_vertex_ids: Vec<VertexId>,
+    source_normal_ids: Vec<NormalId>,
     map: HashMap<(VertexId, NormalId, u32, u32), u32>,
 }
 
@@ -227,6 +230,8 @@ impl GlMeshBuilder {
                     uv: vert.uv,
                 });
                 self.normals.push(Normal { normal: bsp_data.norms[vert.normal_id.0 as usize].to_tuple() });
+                self.source_vertex_ids.push(vert.vertex_id);
+                self.source_normal_ids.push(vert.normal_id);
                 n.try_into().unwrap()
             })
     }
@@ -293,6 +298,7 @@ impl GlMeshesBuilder {
                 texture_id,
                 vertices: glium::VertexBuffer::new(display, &self.inner.vertices).unwrap(),
                 normals: glium::VertexBuffer::new(display, &self.inner.normals).unwrap(),
+                heat: glium::VertexBuffer::new(display, &vec![Heat { heat: 0.0 }; self.inner.vertices.len()]).unwrap(),
                 indices: glium::IndexBuffer::new(display, glium::index::PrimitiveType::TrianglesList, &self.indices).unwrap(),
                 wireframe_indices: if self.wireframe_indices.is_empty() {
                     None
@@ -300,6 +306,10 @@ impl GlMeshesBuilder {
                     Some(glium::IndexBuffer::new(display, glium::index::PrimitiveType::LinesList, &self.wireframe_indices).unwrap())
                 },
                 tint_val: 0.0,
+                bind_vertices: self.inner.vertices,
+                bind_normals: self.inner.normals,
+                source_vertex_ids: self.inner.source_vertex_ids,
+                source_normal_ids: self.inner.source_normal_ids,
             })
         }
     }
@@ -309,9 +319,14 @@ struct GlMeshBuffer {
     texture_id: Option<TextureId>,
     vertices: VertexBuffer<Vertex>,
     normals: VertexBuffer<Normal>,
+    heat: VertexBuffer<Heat>,
     indices: IndexBuffer<u32>,
     wireframe_indices: Option<IndexBuffer<u32>>,
     tint_val: f32,
+    bind_vertices: Vec<Vertex>,
+    bind_normals: Vec<Normal>,
+    source_vertex_ids: Vec<VertexId>,
+    source_normal_ids: Vec<NormalId>,
 }
 
 struct GlMeshBuffers {
@@ -357,9 +372,14 @@ impl GlMeshBuffers {
                 texture_id: buf.texture_id,
                 vertices,
                 normals,
+                heat: glium::VertexBuffer::new(display, &vec![Heat { heat: 0.0 }; buf.vertices.len()]).unwrap(),
                 indices,
                 wireframe_indices,
                 tint_val: buf.tint_val,
+                bind_vertices: buf.bind_vertices.clone(),
+                bind_normals: buf.bind_normals.clone(),
+                source_vertex_ids: buf.source_vertex_ids.clone(),
+                source_normal_ids: buf.source_normal_ids.clone(),
             });
         }
         new_bufs
@@ -387,6 +407,13 @@ pub struct Normal {
 }
 
 glium::implement_vertex!(Normal, normal);
+
+#[derive(Copy, Clone)]
+struct Heat {
+    heat: f32,
+}
+
+glium::implement_vertex!(Heat, heat);
 
 // pof tools uses an indirection here, including extra data that is not necessarily part of the canonical pof model itself
 // but is useful to associate along with it, particularly for the undo system
@@ -436,9 +463,56 @@ impl Model {
 ///     * `Err(panic message)`: the loading failed! Probably while parsing the model
 type LoadingThread = Option<Receiver<Result<Option<Box<pof::Model>>, String>>>;
 
+struct SkinPreviewState {
+    evaluator: SkinPreview,
+    animations: Vec<AnimationClip>,
+    selected_animation: usize,
+    time: f32,
+    playing: bool,
+    looping: bool,
+    heatmap: bool,
+    use_animation: bool,
+    heat_bone: Option<SubmodelId>,
+    open: bool,
+    enabled: bool,
+    last_tick: Instant,
+}
+
+impl SkinPreviewState {
+    fn new(model: &pof::Model, animations: Vec<AnimationClip>) -> Self {
+        let use_animation = !animations.is_empty();
+        Self {
+            evaluator: SkinPreview::new(model),
+            animations,
+            selected_animation: 0,
+            time: 0.0,
+            playing: false,
+            looping: true,
+            heatmap: false,
+            use_animation,
+            heat_bone: None,
+            open: true,
+            enabled: true,
+            last_tick: Instant::now(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RiggedImportState {
+    open: bool,
+    static_path: PathBuf,
+    rigged_path: PathBuf,
+    feature_path: PathBuf,
+    output_path: PathBuf,
+    error: Option<String>,
+    summary: Option<String>,
+    receiver: Option<Receiver<Result<pof::GltfSkinImportReport, String>>>,
+}
+
 impl PofToolsGui {
-    fn save_model(model: &pof::Model) -> Option<String> {
-        let mut out = None;
+    fn save_model(model: &pof::Model) -> Result<Option<String>, String> {
+        let mut out = Ok(None);
         // use a scoped thread here, its ok to block the main window for now i guess
         crossbeam::thread::scope(|s| {
             s.spawn(|_| {
@@ -451,19 +525,21 @@ impl PofToolsGui {
                     .add_filter("GL Transmission Format (Binary)", &["glb"])
                     .show_save_single_file();
                 if let Ok(Some(path)) = path {
-                    let mut file = File::create(path.clone()).unwrap();
-                    match path.extension().map(|ext| ext.to_ascii_lowercase()) {
-                        Some(s) if s == "glb" => model.write_gltf(&mut file, true).unwrap(),
-                        Some(s) if s == "gltf" => model.write_gltf(&mut file, false).unwrap(),
-                        Some(s) if s == "dae" => model.write_dae(&mut file).unwrap(),
-                        Some(s) if s == "pof" => model.write(&mut file).unwrap(),
-                        s => panic!("unexpected extension {:?}", s),
-                    }
-                    out = Some(path.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string());
+                    let mut bytes = Vec::new();
+                    let result = match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                        Some("glb") => model.write_gltf(&mut bytes, true).map_err(|error| error.to_string()),
+                        Some("gltf") => model.write_gltf(&mut bytes, false).map_err(|error| error.to_string()),
+                        Some("dae") => model.write_dae(&mut bytes).map_err(|error| format!("{error:?}")),
+                        Some("pof") => model.write(&mut bytes).map_err(|error| error.to_string()),
+                        extension => Err(format!("unexpected extension {extension:?}")),
+                    };
+                    out = result
+                        .and_then(|_| pof::replace_file(&path, &bytes).map_err(|error| error.to_string()))
+                        .map(|_| Some(path.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string()));
                 }
             });
         })
-        .unwrap();
+        .map_err(|_| "save thread panicked".to_string())?;
         out
     }
 
@@ -521,6 +597,7 @@ impl PofToolsGui {
     /// opens a thread which opens the dialog and starts parsing a model
     fn start_loading_model(&mut self, filepath: Option<PathBuf>) {
         let (sender, receiver) = std::sync::mpsc::channel();
+        self.ui_state.load_error = None;
         self.model_loading_thread = Some(receiver);
 
         // the model loading thread
@@ -533,6 +610,7 @@ impl PofToolsGui {
             let response = thread.try_recv();
             match response {
                 Ok(Ok(Some(data))) => {
+                    self.ui_state.load_error = None;
                     self.model = Box::new(Model {
                         pof_model: *data,
                         texture_map: HashMap::new(),
@@ -547,7 +625,10 @@ impl PofToolsGui {
                 }
                 Err(TryRecvError::Disconnected) => self.model_loading_thread = None,
                 Ok(Ok(None)) => self.model_loading_thread = None,
-                Ok(Err(_)) => self.model_loading_thread = None,
+                Ok(Err(error)) => {
+                    self.ui_state.load_error = Some(error);
+                    self.model_loading_thread = None;
+                }
 
                 Err(TryRecvError::Empty) => {}
             }
@@ -594,6 +675,7 @@ impl PofToolsGui {
         self.camera_scale = self.model.header.max_radius * 1.5;
         self.ui_state.last_selected_smodel = self.model.header.detail_levels.first().copied();
         self.ui_state.tree_view_selection = TreeValue::Header;
+        self.skin_preview = (!self.model.skin.is_empty()).then(|| SkinPreviewState::new(&self.model.pof_model, vec![]));
 
         self.maybe_recalculate_3d_helpers(display);
         self.load_textures();
@@ -602,6 +684,214 @@ impl PofToolsGui {
         window.set_title(&format!("Pof Tools v{} - {}", POF_TOOLS_VERSION, filename));
 
         info!("Loaded {}", filename);
+    }
+
+    fn handle_rigged_import(&mut self, window: &Window, display: &Display<WindowSurface>) -> bool {
+        let response = self.rigged_import.receiver.as_ref().map(Receiver::try_recv);
+        match response {
+            Some(Ok(Ok(report))) => {
+                let pof::GltfSkinImportReport { model, animations, mesh_vertices, bones, collision_proxies, attachments, turrets } = report;
+                self.model = Box::new(Model {
+                    pof_model: model,
+                    texture_map: HashMap::new(),
+                    submodel_transform_matrix: Default::default(),
+                    submodel_duplicated: Default::default(),
+                    buffer_meshes: Default::default(),
+                });
+                self.finish_loading_model(window, display);
+                self.skin_preview = Some(SkinPreviewState::new(&self.model.pof_model, animations));
+                self.update_skin_preview_buffers();
+                self.rigged_import.receiver = None;
+                self.rigged_import.summary = Some(format!(
+                    "Imported {mesh_vertices} vertices, {bones} bones, {collision_proxies} collision proxies, {attachments} attachments, and {turrets} turrets."
+                ));
+                self.rigged_import.error = None;
+                true
+            }
+            Some(Ok(Err(error))) => {
+                self.rigged_import.receiver = None;
+                self.rigged_import.error = Some(error);
+                false
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.rigged_import.receiver = None;
+                self.rigged_import.error = Some("rigged import stopped unexpectedly".to_string());
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn update_skin_preview_buffers(&mut self) {
+        let Some(state) = &self.skin_preview else { return };
+        let selected_bone = match self.ui_state.tree_view_selection {
+            TreeValue::Submodels(SubmodelTreeValue::Submodel(id)) => Some(id),
+            _ => None,
+        };
+        for section in self.model.skin.clone() {
+            let positions = state.enabled.then(|| state.evaluator.deform_positions(&self.model.pof_model, &section));
+            let heat = selected_bone.map(|bone| SkinPreview::heatmap(&section, bone));
+            let normals_source = self.model.submodels[section.mesh_submodel].bsp_data.norms.clone();
+            for buffer in &mut self.model.buffer_meshes[section.mesh_submodel].buffers {
+                let mut vertices = buffer.bind_vertices.clone();
+                let mut normals = buffer.bind_normals.clone();
+                let mut heat_values = vec![Heat { heat: 0.0 }; vertices.len()];
+                for index in 0..vertices.len() {
+                    let vertex = buffer.source_vertex_ids[index];
+                    if let Some(positions) = &positions {
+                        vertices[index].position = positions[vertex.0 as usize].to_tuple();
+                    }
+                    let normal = normals_source[buffer.source_normal_ids[index].0 as usize];
+                    if state.enabled {
+                        normals[index].normal = state.evaluator.deform_normal(&section, vertex, normal).to_tuple();
+                    }
+                    if state.enabled && state.heatmap {
+                        heat_values[index].heat = heat.as_ref().map_or(0.0, |values| values[vertex.0 as usize]);
+                    }
+                }
+                buffer.vertices.write(&vertices);
+                buffer.normals.write(&normals);
+                buffer.heat.write(&heat_values);
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_skin_preview(&mut self) {
+        if let Some(state) = &mut self.skin_preview {
+            state.evaluator = SkinPreview::new(&self.model.pof_model);
+            let clip = (state.enabled && state.use_animation).then(|| state.animations.get(state.selected_animation)).flatten().cloned();
+            state.evaluator.evaluate(&self.model.pof_model, clip.as_ref(), state.time, state.looping);
+        }
+        self.update_skin_preview_buffers();
+        self.ui_state.viewport_3d_dirty = true;
+    }
+
+    pub(crate) fn add_collision_proxy(&mut self, display: &Display<WindowSurface>, parent: SubmodelId, shape: CollisionShape) -> SubmodelId {
+        let texture = self.model.textures.iter().position(|name| name.eq_ignore_ascii_case("invisible")).unwrap_or_else(|| {
+            self.model.textures.push("invisible".to_string());
+            self.model.textures.len() - 1
+        });
+        let texture = TextureId(texture as u32);
+        self.model.texture_map.insert(texture, texture);
+        let id = SubmodelId(self.model.submodels.len() as u32);
+        let mut number = 1;
+        let name = loop {
+            let candidate = format!("collision_{number:03}");
+            if self.model.submodels.iter().all(|submodel| submodel.name != candidate) { break candidate; }
+            number += 1;
+        };
+        let size = (self.model.header.max_radius * 0.15).max(0.1);
+        let mut submodel = Submodel {
+            id,
+            parent: Some(parent),
+            name,
+            bsp_data: pof::collision_primitive(shape, Vec3d::new(size, size, size), texture),
+            ..Default::default()
+        };
+        pof::properties_set_flag(&mut submodel.properties, "$collide_invisible");
+        submodel.bbox = submodel.recalc_bbox();
+        submodel.radius = submodel.recalc_radius();
+        let buffers = GlMeshBuffers::new(display, &submodel, self.model.textures.len());
+        self.model.submodels[parent].children.push(id);
+        self.model.submodels.push(submodel);
+        self.model.buffer_meshes.push(buffers);
+        self.model.submodel_transform_matrix.push(glm::identity());
+        self.model.submodel_duplicated.push(false);
+        self.model.header.num_submodels = self.model.submodels.len() as u32;
+        let root = self.model.header.detail_levels[0];
+        self.model.expand_bounds_for_submodel(root, id);
+        self.show_collision_proxies = true;
+        self.rebuild_skin_preview();
+        id
+    }
+
+    pub(crate) fn replace_collision_proxy(
+        &mut self, display: &Display<WindowSurface>, id: SubmodelId, shape: CollisionShape, dimensions: Vec3d,
+    ) {
+        let texture = self.model.submodels[id]
+            .bsp_data
+            .collision_tree
+            .leaves()
+            .next()
+            .map_or(TextureId(0), |(_, polygon)| polygon.texture);
+        let num_textures = self.model.textures.len();
+        let submodel = &mut self.model.submodels[id];
+        submodel.bsp_data = pof::collision_primitive(shape, dimensions, texture);
+        submodel.bbox = submodel.recalc_bbox();
+        submodel.radius = submodel.recalc_radius();
+        self.model.buffer_meshes[id] = GlMeshBuffers::new(display, submodel, num_textures);
+        let root = self.model.header.detail_levels[0];
+        self.model.expand_bounds_for_submodel(root, id);
+        self.ui_state.viewport_3d_dirty = true;
+        self.model.recheck_warnings(Set::All);
+        self.model.recheck_errors(Set::All);
+    }
+
+    fn show_skin_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.skin_preview.take() else { return };
+        let now = Instant::now();
+        let elapsed = now.duration_since(state.last_tick).as_secs_f32();
+        state.last_tick = now;
+        if state.enabled && state.playing {
+            let duration = state.animations.get(state.selected_animation).map_or(0.0, |clip| clip.duration);
+            state.time = pof::clip_time(state.time + elapsed, duration, state.looping);
+            if !state.looping && state.time >= duration { state.playing = false; }
+            ctx.request_repaint();
+        }
+
+        let selected_bone = match self.ui_state.tree_view_selection {
+            TreeValue::Submodels(SubmodelTreeValue::Submodel(id)) => Some(id),
+            _ => None,
+        };
+        let mut changed = state.playing || state.heat_bone != selected_bone;
+        state.heat_bone = selected_bone;
+        let mut open = state.open;
+        egui::Window::new("Skin Preview").open(&mut open).default_width(330.0).show(ctx, |ui| {
+            ui.add_enabled_ui(state.enabled, |ui| if let Some(bone) = selected_bone {
+                ui.label(format!("Pose: {}", self.model.submodels[bone].name));
+                let mut rotation = state.evaluator.rotation_degrees(bone);
+                for (value, axis) in rotation.iter_mut().zip(["X", "Y", "Z"]) {
+                    changed |= ui.add(egui::Slider::new(value, -180.0..=180.0).suffix("°").text(axis)).changed();
+                }
+                if changed { state.evaluator.set_rotation_degrees(bone, rotation); }
+            } else {
+                ui.label("Select a bone or submodel in the tree to pose it.");
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Reset bind pose").clicked() { state.evaluator.reset_bind_pose(); state.time = 0.0; state.playing = false; state.use_animation = false; changed = true; }
+                changed |= ui.checkbox(&mut state.heatmap, "Show bone weights").changed();
+            });
+            ui.separator();
+            if state.animations.is_empty() {
+                ui.label("No clips in this session. Import the original rigged GLB to load them.");
+            } else {
+                state.selected_animation = state.selected_animation.min(state.animations.len() - 1);
+                egui::ComboBox::from_label("Animation").selected_text(&state.animations[state.selected_animation].name).show_ui(ui, |ui| {
+                    for (index, animation) in state.animations.iter().enumerate() {
+                        changed |= ui.selectable_value(&mut state.selected_animation, index, &animation.name).changed();
+                    }
+                });
+                let duration = state.animations[state.selected_animation].duration;
+                if changed && state.time > duration { state.time = 0.0; }
+                ui.horizontal(|ui| {
+                    if ui.button(if state.playing { "Pause" } else { "Play" }).clicked() {
+                        // Starting again from a completed non-looping clip should replay it, not stop on the next frame.
+                        if !state.playing && state.time >= duration { state.time = 0.0; }
+                        state.playing = !state.playing;
+                        state.use_animation = true;
+                        changed = true;
+                    }
+                    changed |= ui.checkbox(&mut state.use_animation, "Apply clip").changed();
+                    changed |= ui.checkbox(&mut state.looping, "Loop").changed();
+                });
+                changed |= ui.add(egui::Slider::new(&mut state.time, 0.0..=duration.max(0.001)).text("Time").suffix(" s")).changed();
+            }
+        });
+        state.open = open;
+        let clip = (state.enabled && state.use_animation).then(|| state.animations.get(state.selected_animation)).flatten();
+        if changed { state.evaluator.evaluate(&self.model.pof_model, clip, state.time, state.looping); }
+        self.skin_preview = Some(state);
+        if changed { self.update_skin_preview_buffers(); self.ui_state.viewport_3d_dirty = true; }
     }
 
     fn handle_texture_loading_thread(&mut self, display: &Display<WindowSurface>) {
@@ -675,6 +965,82 @@ pub fn start_loading_import_model(thread: &mut LoadingThread) {
     std::thread::spawn(move || drop(sender.send(PofToolsGui::load_model(None))));
 }
 
+impl PofToolsGui {
+    fn show_rigged_import_window(&mut self, ctx: &egui::Context) {
+        let mut state = std::mem::take(&mut self.rigged_import);
+        let mut open = state.open;
+        egui::Window::new("Import Rigged Model").open(&mut open).resizable(true).show(ctx, |ui| {
+            let path_field = |ui: &mut egui::Ui, label: &str, path: &mut PathBuf, save: bool, optional: bool| {
+                ui.label(if optional { format!("{label} (optional)") } else { label.to_string() });
+                ui.horizontal(|ui| {
+                    let mut text = path.to_string_lossy().into_owned();
+                    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(390.0)).changed() { *path = PathBuf::from(text); }
+                    if ui.button("Browse…").clicked() {
+                        let dialog = FileDialog::new();
+                        let chosen = if save {
+                            dialog.add_filter("Parallax Object File", &["pof"]).show_save_single_file()
+                        } else if optional {
+                            dialog.add_filter("POF skin features", &["features", "txt"]).show_open_single_file()
+                        } else {
+                            dialog.add_filter("glTF", &["gltf", "glb"]).show_open_single_file()
+                        };
+                        if let Ok(Some(chosen)) = chosen { *path = chosen; }
+                    }
+                    if optional && !path.as_os_str().is_empty() && ui.button("Clear").clicked() { path.clear(); }
+                });
+            };
+            path_field(ui, "Static mesh GLB", &mut state.static_path, false, false);
+            path_field(ui, "Rigged GLB", &mut state.rigged_path, false, false);
+            path_field(ui, "Feature file", &mut state.feature_path, false, true);
+            path_field(ui, "Output POF", &mut state.output_path, true, false);
+
+            if let Some(error) = &state.error { ui.colored_label(egui::Color32::RED, error); }
+            if let Some(summary) = &state.summary { ui.colored_label(egui::Color32::LIGHT_GREEN, summary); }
+            ui.separator();
+            let busy = state.receiver.is_some();
+            if busy { ui.spinner(); }
+            if ui.add_enabled(!busy, egui::Button::new("Import and open")).clicked() {
+                state.error = validate_rigged_import(&state).err();
+                state.summary = None;
+                if state.error.is_none() {
+                    let static_path = state.static_path.clone();
+                    let rigged_path = state.rigged_path.clone();
+                    let feature_path = (!state.feature_path.as_os_str().is_empty()).then(|| state.feature_path.clone());
+                    let output_path = state.output_path.clone();
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    state.receiver = Some(receiver);
+                    if let Err(error) = std::thread::Builder::new().name(RIGGED_IMPORT_THREAD.to_string()).spawn(move || {
+                        let result = pof::import_gltf_skin(&static_path, &rigged_path, &output_path, feature_path.as_deref()).map_err(|error| error.to_string());
+                        let _ = sender.send(result);
+                    }) {
+                        state.receiver = None;
+                        state.error = Some(format!("could not start import: {error}"));
+                    }
+                }
+            }
+        });
+        state.open = open;
+        self.rigged_import = state;
+    }
+}
+
+fn validate_rigged_import(state: &RiggedImportState) -> Result<(), String> {
+    for (label, path) in [("Static mesh GLB", &state.static_path), ("Rigged GLB", &state.rigged_path)] {
+        if !path.is_file() { return Err(format!("{label} does not exist: {}", path.display())); }
+        if !matches!(path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("glb" | "gltf")) {
+            return Err(format!("{label} must be a .glb or .gltf file"));
+        }
+    }
+    if !state.feature_path.as_os_str().is_empty() && !state.feature_path.is_file() {
+        return Err(format!("Feature file does not exist: {}", state.feature_path.display()));
+    }
+    if state.output_path.as_os_str().is_empty() || state.output_path.extension().and_then(|ext| ext.to_str()).is_none_or(|ext| !ext.eq_ignore_ascii_case("pof")) {
+        return Err("Output must be a .pof file".to_string());
+    }
+    Ok(())
+}
+
+const RIGGED_IMPORT_THREAD: &str = "pof-rigged-import";
 const POF_TOOLS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
@@ -682,6 +1048,11 @@ fn main() {
     let default_hook = std::panic::take_hook();
     let (panic_data_send, panic_data_recv) = std::sync::mpsc::sync_channel(1);
     std::panic::set_hook(Box::new(move |panic_info| {
+        // The glTF importer catches asset-validation panics and turns them into
+        // recoverable errors for the diagnostics bar.
+        if std::thread::current().name() == Some(RIGGED_IMPORT_THREAD) {
+            return;
+        }
         default_hook(panic_info);
         let backtrace = backtrace::Backtrace::new();
         let msg = panic_info.payload().downcast_ref::<String>().map_or("unknown panic", |x| x);
@@ -741,6 +1112,11 @@ fn main() {
                 // handle whether the thread which handles loading has responded (if it exists)
                 if pt_gui.handle_model_loading_thread(&window, &display) {
                     undo_history.clear();
+                    pt_gui.gizmo_drag = None;
+                }
+                if pt_gui.handle_rigged_import(&window, &display) {
+                    undo_history.clear();
+                    pt_gui.gizmo_drag = None;
                 }
 
                 pt_gui.handle_texture_loading_thread(&display);
@@ -760,6 +1136,11 @@ fn main() {
 
                     // undo/redo
                     if egui.egui_ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+                        // an in-progress gizmo drag was never pushed to history; revert its
+                        // live-applied delta first so the undo doesn't land on top of it
+                        if let Some(drag) = pt_gui.gizmo_drag.take() {
+                            pt_gui.revert_gizmo_drag(&drag);
+                        }
                         undo_history.undo(&mut *pt_gui.model);
 
                         pt_gui.model.recalc_semantic_name_links();
@@ -850,9 +1231,15 @@ fn main() {
                     view_mat.prepend_translation_mut(&glm::vec3(-pt_gui.camera_offset.x, -pt_gui.camera_offset.y, -pt_gui.camera_offset.z));
                     view_mat.prepend_translation_mut(&glm::vec3(-model.visual_center.x, -model.visual_center.y, -model.visual_center.z));
 
+                    // egui positions are in logical points but the framebuffer is in physical pixels,
+                    // so scale by pixels_per_point or hit-testing lands offset on scaled displays
+                    let pixels_per_point = egui.egui_ctx().pixels_per_point();
                     let mouse_pos = egui.egui_ctx().input(|i| {
                         i.pointer.hover_pos().map(|pos| {
-                            ((pos.x / target.get_dimensions().0 as f32) * 2.0 - 1.0, (pos.y / target.get_dimensions().1 as f32) * 2.0 - 1.0)
+                            (
+                                (pos.x * pixels_per_point / target.get_dimensions().0 as f32) * 2.0 - 1.0,
+                                (pos.y * pixels_per_point / target.get_dimensions().1 as f32) * 2.0 - 1.0,
+                            )
                         })
                     });
                     let mouse_vec = {
@@ -988,6 +1375,236 @@ fn main() {
                     }
 
                     //
+                    // TRANSFORM GIZMO ============================================================================================
+                    //
+
+                    // G/R/S mode hotkeys, gated on the viewport being hovered, egui not capturing the keyboard,
+                    // no modifiers held (so e.g. ctrl+S doesn't toggle scale), and no drag being in progress
+                    if mouse_in_3d_viewport && !egui.egui_ctx().wants_keyboard_input() && pt_gui.gizmo_drag.is_none() {
+                        if let Some(gizmo_target) = pt_gui.gizmo_target() {
+                            egui.egui_ctx().input(|input| {
+                                for (key, mode) in [
+                                    (egui::Key::G, GizmoMode::Translate),
+                                    (egui::Key::R, GizmoMode::Rotate),
+                                    (egui::Key::S, GizmoMode::Scale),
+                                ] {
+                                    // rotate/scale only apply to submodels
+                                    let applicable = mode == GizmoMode::Translate || matches!(gizmo_target, GizmoTarget::Submodel(_));
+                                    if applicable && input.modifiers.is_none() && input.key_pressed(key) {
+                                        pt_gui.gizmo_mode = if pt_gui.gizmo_mode == Some(mode) { None } else { Some(mode) };
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    // ponytail: screen-constant-ish handle size; ignores camera panning, fine in practice
+                    let gizmo_len = pt_gui.camera_scale * 0.15;
+
+                    // hit-test the gizmo handles, and maybe start a drag (never while a lollipop drag is live)
+                    pt_gui.gizmo_hover_axis = None;
+                    if pt_gui.gizmo_drag.is_none() && pt_gui.drag_lollipop.is_none() && mouse_in_3d_viewport {
+                        if let (Some(gizmo_target), Some(mode), Some((ray_a, ray_b))) = (pt_gui.gizmo_target(), pt_gui.gizmo_mode, mouse_vec) {
+                            let mode = effective_gizmo_mode(mode, gizmo_target);
+                            let center = gizmo_center(&mut pt_gui.model, gizmo_target);
+                            let axes = gizmo_axes(&pt_gui.model, gizmo_target, pt_gui.gizmo_local);
+
+                            let mut best = gizmo_len * 0.2;
+                            for (i, axis) in axes.iter().enumerate() {
+                                let dist = match mode {
+                                    // translate/scale handles are grabbed by their tips
+                                    GizmoMode::Translate | GizmoMode::Scale => {
+                                        let tip = center + *axis * gizmo_len;
+                                        (closest_approach(ray_a, ray_b, tip) - tip).magnitude()
+                                    }
+                                    // rotation rings are grabbed anywhere along their circumference
+                                    GizmoMode::Rotate => match ray_plane_intersect(center, *axis, ray_a, ray_b) {
+                                        Some(hit) => ((hit - center).magnitude() - gizmo_len).abs(),
+                                        None => f32::INFINITY,
+                                    },
+                                };
+                                if dist < best {
+                                    best = dist;
+                                    pt_gui.gizmo_hover_axis = Some(i);
+                                }
+                            }
+
+                            if let Some(axis_idx) = pt_gui.gizmo_hover_axis {
+                                if egui.egui_ctx().input(|input| input.pointer.button_clicked(PointerButton::Primary)) {
+                                    let axis_vec = axes[axis_idx];
+                                    pt_gui.gizmo_drag = match mode {
+                                        GizmoMode::Translate | GizmoMode::Scale => axis_ray_param(center, axis_vec, ray_a, ray_b)
+                                            .filter(|s| mode == GizmoMode::Translate || s.abs() > gizmo_len * 1e-3)
+                                            .map(|s| GizmoDrag {
+                                                mode,
+                                                target: gizmo_target,
+                                                axis: axis_idx,
+                                                axis_vec,
+                                                center,
+                                                start_param: s,
+                                                last_param: if mode == GizmoMode::Scale { 1.0 } else { s },
+                                                last_vec: Vec3d::ZERO,
+                                                accum_offset: Vec3d::ZERO,
+                                                accum_mat: glm::identity(),
+                                            }),
+                                        GizmoMode::Rotate => ray_plane_intersect(center, axis_vec, ray_a, ray_b)
+                                            .filter(|hit| (*hit - center).magnitude() > gizmo_len * 1e-3)
+                                            .map(|hit| GizmoDrag {
+                                                mode,
+                                                target: gizmo_target,
+                                                axis: axis_idx,
+                                                axis_vec,
+                                                center,
+                                                start_param: 0.0,
+                                                last_param: 0.0,
+                                                last_vec: (hit - center).normalize(),
+                                                accum_offset: Vec3d::ZERO,
+                                                accum_mat: glm::identity(),
+                                            }),
+                                    };
+                                }
+                            }
+                        }
+                    }
+
+                    // continue, cancel, or finish an active gizmo drag
+                    if let Some(mut drag) = pt_gui.gizmo_drag.take() {
+                        let (primary_down, escape) = egui
+                            .egui_ctx()
+                            .input(|input| (input.pointer.primary_down(), input.key_pressed(egui::Key::Escape)));
+                        let target_gone = match drag.target {
+                            GizmoTarget::Submodel(id) => id.0 as usize >= pt_gui.model.submodels.len(),
+                            GizmoTarget::Point(_) => false, // same staleness assumptions as the lollipop drag
+                        };
+                        let preview_active = pt_gui.skin_preview.as_ref().is_some_and(|preview| preview.enabled);
+
+                        if target_gone {
+                            // the model changed underneath us, just drop the drag
+                        } else if escape || preview_active {
+                            pt_gui.revert_gizmo_drag(&drag);
+                        } else if !primary_down {
+                            // completed drag: push one undo action. The change is already applied, so the
+                            // first invocation is a no-op (same pattern as the lollipop drag above)
+                            let gizmo_target = drag.target;
+                            let func: Option<Box<dyn FnMut(&mut Model)>> = match (drag.mode, drag.target) {
+                                (GizmoMode::Translate, _) if drag.accum_offset != Vec3d::ZERO => {
+                                    let mut delta = -drag.accum_offset;
+                                    let mut first_time = true;
+                                    Some(Box::new(move |model: &mut Model| {
+                                        info!("Modifying: gizmo translate");
+                                        if first_time {
+                                            first_time = false;
+                                        } else {
+                                            apply_gizmo_translation(model, gizmo_target, delta);
+                                            delta = -delta;
+                                        }
+                                    }))
+                                }
+                                (GizmoMode::Rotate | GizmoMode::Scale, GizmoTarget::Submodel(id))
+                                    if drag.accum_mat != glm::identity::<f32, 4>() =>
+                                {
+                                    drag.accum_mat.try_inverse().map(|inv| -> Box<dyn FnMut(&mut Model)> {
+                                        let mut mat = inv;
+                                        let mut first_time = true;
+                                        Box::new(move |model: &mut Model| {
+                                            info!("Modifying: gizmo transform submodel {:?}", id);
+                                            if first_time {
+                                                first_time = false;
+                                            } else if apply_world_transform(model, id, &mat) {
+                                                mat = mat.try_inverse().unwrap_or(mat);
+                                            }
+                                        })
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if let Some(function) = func {
+                                let _ = undo_history.apply(&mut pt_gui.model, UndoAction { function });
+                                pt_gui.model.recheck_warnings(Set::One(pof::Warning::Detail0NonZeroOffset));
+                            }
+                        } else {
+                            if let Some((ray_a, ray_b)) = mouse_vec {
+                                match (drag.mode, drag.target) {
+                                    (GizmoMode::Translate, _) => {
+                                        if let Some(s) = axis_ray_param(drag.center, drag.axis_vec, ray_a, ray_b) {
+                                            let delta = drag.axis_vec * (s - drag.last_param);
+                                            apply_gizmo_translation(&mut pt_gui.model, drag.target, delta);
+                                            drag.accum_offset += delta;
+                                            drag.last_param = s;
+                                        }
+                                    }
+                                    (GizmoMode::Rotate, GizmoTarget::Submodel(id)) => {
+                                        if let Some(hit) = ray_plane_intersect(drag.center, drag.axis_vec, ray_a, ray_b) {
+                                            let v = hit - drag.center;
+                                            if v.magnitude() > 1e-6 {
+                                                let v = v.normalize();
+                                                let delta_angle = drag.last_vec.cross(&v).dot(&drag.axis_vec).atan2(drag.last_vec.dot(&v));
+                                                if delta_angle != 0.0 {
+                                                    let rot = glm::rotation(delta_angle, &drag.axis_vec.into());
+                                                    if apply_world_transform(&mut pt_gui.model, id, &rot) {
+                                                        drag.accum_mat = rot * drag.accum_mat;
+                                                        drag.last_vec = v;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (GizmoMode::Scale, GizmoTarget::Submodel(id)) => {
+                                        if let Some(s) = axis_ray_param(drag.center, drag.axis_vec, ray_a, ray_b) {
+                                            // total factor relative to the drag start, clamped away from zero
+                                            // (which also prevents dragging through the center into a mirror)
+                                            let total = (s / drag.start_param).clamp(0.01, 100.0);
+                                            let step = total / drag.last_param;
+                                            if step != 1.0 {
+                                                let scale = axis_scaling(drag.axis_vec, step);
+                                                if apply_world_transform(&mut pt_gui.model, id, &scale) {
+                                                    drag.accum_mat = scale * drag.accum_mat;
+                                                    drag.last_param = total;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            pt_gui.ui_state.refresh_properties_panel(&pt_gui.model);
+                            pt_gui.ui_state.viewport_3d_dirty = true;
+                            pt_gui.gizmo_drag = Some(drag);
+                        }
+                    }
+
+                    // click to select: pick the submodel under the cursor, unless the click is
+                    // grabbing a gizmo handle or a lollipop
+                    if pt_gui.click_select
+                        && mouse_in_3d_viewport
+                        && pt_gui.gizmo_hover_axis.is_none()
+                        && pt_gui.gizmo_drag.is_none()
+                        && pt_gui.hover_lollipop.is_none()
+                        && pt_gui.drag_lollipop.is_none()
+                    {
+                        if let Some((ray_a, ray_b)) = mouse_vec {
+                            if egui.egui_ctx().input(|input| input.pointer.button_clicked(PointerButton::Primary)) {
+                                if let Some(id) = pt_gui.ray_pick_submodel(ray_a, ray_b) {
+                                    pt_gui.select_new_tree_val(TreeValue::Submodels(SubmodelTreeValue::Submodel(id)));
+                                    // rebuild the panel now: it must match the new selection family
+                                    // before it is next drawn, or its unreachable!() arms fire
+                                    pt_gui.ui_state.refresh_properties_panel(&pt_gui.model);
+                                }
+                            }
+                        }
+                    }
+
+                    // resolve the gizmo's draw parameters now: the render section below holds a
+                    // shared borrow of the model, and gizmo_center needs it mutably
+                    let mut gizmo_draw = None;
+                    if let (Some(gizmo_target), Some(mode)) = (pt_gui.gizmo_target(), pt_gui.gizmo_mode) {
+                        let mode = effective_gizmo_mode(mode, gizmo_target);
+                        let center = gizmo_center(&mut pt_gui.model, gizmo_target);
+                        let axes = gizmo_axes(&pt_gui.model, gizmo_target, pt_gui.gizmo_local);
+                        gizmo_draw = Some((mode, center, axes));
+                    }
+
+                    //
                     // TIME TO RENDER STUFF =======================================================================================
                     //
 
@@ -1076,19 +1693,56 @@ fn main() {
                         let id = SubmodelId(i as u32);
                         // only render if its currently being displayed
                         if displayed_submodels.0.get(i).is_some_and(|val| *val) {
-                            let mut mat = pt_gui.model.submodel_transform_matrix[id];
-                            mat.append_translation_mut(&pt_gui.model.get_total_submodel_offset(id).into());
+                            let preview = pt_gui.skin_preview.as_ref().filter(|preview| preview.enabled);
+                            let mat = if let Some(preview) = preview {
+                                preview.evaluator.submodel_transform(id) * pt_gui.model.submodel_transform_matrix[id]
+                            } else {
+                                let mut mat = pt_gui.model.submodel_transform_matrix[id];
+                                mat.append_translation_mut(&pt_gui.model.get_total_submodel_offset(id).into());
+                                mat
+                            };
 
                             let matrix = view_mat * mat;
                             let norm_matrix: [[f32; 3]; 3] = glm::mat4_to_mat3(&matrix).try_inverse().unwrap().transpose().into();
                             let vert_matrix: [[f32; 4]; 4] = (perspective_matrix * matrix).into();
 
                             for buffer_mesh in &buffer_meshes.buffers {
-                                let indices = if pt_gui.display_mode == DisplayMode::Wireframe {
+                                let collision_proxy = properties_get_field(&pt_gui.model.submodels[id].properties, "$collide_invisible").is_some();
+                                if collision_proxy && !pt_gui.show_collision_proxies { continue; }
+                                let indices = if pt_gui.display_mode == DisplayMode::Wireframe || collision_proxy {
                                     buffer_mesh.wireframe_indices.as_ref().unwrap_or(&buffer_mesh.indices)
                                 } else {
                                     &buffer_mesh.indices
                                 };
+
+                                let show_heat = pt_gui.skin_preview.as_ref().is_some_and(|preview| preview.enabled && preview.heatmap)
+                                    && pt_gui.model.skin.iter().any(|section| section.mesh_submodel == id);
+                                if show_heat {
+                                    let uniforms = glium::uniform! {
+                                        norm_matrix: norm_matrix,
+                                        vert_matrix: vert_matrix,
+                                        u_light: <[f32; 3]>::from(light_vec),
+                                    };
+                                    target.draw(
+                                        (&buffer_mesh.vertices, &buffer_mesh.normals, &buffer_mesh.heat),
+                                        indices,
+                                        &pt_gui.graphics.heat_material_shader,
+                                        &uniforms,
+                                        &pt_gui.graphics.default_material_draw_params,
+                                    ).unwrap();
+                                    continue;
+                                }
+                                if collision_proxy {
+                                    let uniforms = glium::uniform! { vert_matrix: vert_matrix };
+                                    target.draw(
+                                        &buffer_mesh.vertices,
+                                        indices,
+                                        &pt_gui.graphics.wireframe_shader,
+                                        &uniforms,
+                                        &pt_gui.graphics.wireframe_params,
+                                    ).unwrap();
+                                    continue;
+                                }
 
                                 if let Some(texture) = buffer_mesh
                                     .texture_id
@@ -1428,12 +2082,109 @@ fn main() {
                             .unwrap();
                     }
 
+                    // draw the transform gizmo (always on top, like the lollipop sticks)
+                    if let Some((mode, center, axes)) = gizmo_draw {
+                        let active_axis = pt_gui.gizmo_drag.as_ref().map(|drag| drag.axis).or(pt_gui.gizmo_hover_axis);
+                        let world_vert_matrix: [[f32; 4]; 4] = (perspective_matrix * view_mat).into();
+
+                        for (i, axis) in axes.iter().enumerate() {
+                            let color = if active_axis == Some(i) { GIZMO_HOVER_COLOR } else { GIZMO_AXIS_COLORS[i] };
+                            // the stick shader halves its color, so compensate
+                            let stick_color = color.map(|c| c * 2.0);
+
+                            match mode {
+                                GizmoMode::Translate | GizmoMode::Scale => {
+                                    let tip = center + *axis * gizmo_len;
+                                    let verts = [
+                                        Vertex { position: (center.x, center.y, center.z), uv: (0.0, 0.0) },
+                                        Vertex { position: (tip.x, tip.y, tip.z), uv: (0.0, 0.0) },
+                                    ];
+                                    let uniforms = glium::uniform! {
+                                        vert_matrix: world_vert_matrix,
+                                        lollipop_color: stick_color,
+                                    };
+                                    target
+                                        .draw(
+                                            &glium::VertexBuffer::new(&display, &verts).unwrap(),
+                                            glium::index::NoIndices(glium::index::PrimitiveType::LinesList),
+                                            &pt_gui.graphics.lollipop_stick_shader,
+                                            &uniforms,
+                                            &pt_gui.graphics.lollipop_stick_params,
+                                        )
+                                        .unwrap();
+
+                                    if mode == GizmoMode::Translate {
+                                        // arrowhead tip
+                                        let mut mat = glm::translation::<f32>(&tip.into());
+                                        mat *= axis.to_rotation_matrix();
+                                        mat *= glm::scaling(&glm::vec3(gizmo_len * 0.15, gizmo_len * 0.15, gizmo_len * 0.15));
+                                        let vert_matrix: [[f32; 4]; 4] = (perspective_matrix * view_mat * mat).into();
+                                        let uniforms = glium::uniform! {
+                                            vert_matrix: vert_matrix,
+                                            lollipop_color: color,
+                                        };
+                                        target
+                                            .draw(
+                                                &pt_gui.graphics.arrowhead_verts,
+                                                &pt_gui.graphics.arrowhead_indices,
+                                                &pt_gui.graphics.arrowhead_shader,
+                                                &uniforms,
+                                                &pt_gui.graphics.lollipop_stick_params,
+                                            )
+                                            .unwrap();
+                                    } else {
+                                        // wireframe cube tip
+                                        let side = gizmo_len * 0.12;
+                                        let mut mat = glm::translation::<f32>(&glm::vec3(tip.x - side * 0.5, tip.y - side * 0.5, tip.z - side * 0.5));
+                                        mat *= glm::scaling(&glm::vec3(side, side, side));
+                                        let vert_matrix: [[f32; 4]; 4] = (perspective_matrix * view_mat * mat).into();
+                                        let uniforms = glium::uniform! {
+                                            vert_matrix: vert_matrix,
+                                            lollipop_color: stick_color,
+                                        };
+                                        target
+                                            .draw(
+                                                &pt_gui.graphics.box_verts,
+                                                &pt_gui.graphics.box_indices,
+                                                &pt_gui.graphics.lollipop_stick_shader,
+                                                &uniforms,
+                                                &pt_gui.graphics.lollipop_stick_params,
+                                            )
+                                            .unwrap();
+                                    }
+                                }
+                                GizmoMode::Rotate => {
+                                    // the circle primitive lies in the XY plane; rotate its +Z normal onto the axis
+                                    let mut mat = glm::translation::<f32>(&center.into());
+                                    mat *= axis.to_rotation_matrix();
+                                    mat *= glm::rotation(-std::f32::consts::FRAC_PI_2, &glm::vec3(1.0, 0.0, 0.0));
+                                    mat *= glm::scaling(&glm::vec3(gizmo_len, gizmo_len, gizmo_len));
+                                    let vert_matrix: [[f32; 4]; 4] = (perspective_matrix * view_mat * mat).into();
+                                    let uniforms = glium::uniform! {
+                                        vert_matrix: vert_matrix,
+                                        lollipop_color: stick_color,
+                                    };
+                                    target
+                                        .draw(
+                                            &pt_gui.graphics.circle_verts,
+                                            &pt_gui.graphics.circle_indices,
+                                            &pt_gui.graphics.lollipop_stick_shader,
+                                            &uniforms,
+                                            &pt_gui.graphics.lollipop_stick_params,
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    }
+
                     // don't display lollipops if you're in header or submodels, unless display_origin is on, since that's the only lollipop they have
 
                     let display_lollipops = (!matches!(pt_gui.ui_state.tree_view_selection, TreeValue::Header)
                         && !matches!(pt_gui.ui_state.tree_view_selection, TreeValue::Submodels(_)))
                         || pt_gui.display_origin
-                        || pt_gui.display_uvec_fvec;
+                        || pt_gui.display_uvec_fvec
+                        || pt_gui.show_bones;
 
                     if display_lollipops {
                         for lollipop_group in &pt_gui.lollipops {
@@ -1540,8 +2291,14 @@ fn main() {
 
                             if let Some((turret_idx, _)) = pt_gui.model.turrets.iter().enumerate().find(|(_, turret)| turret.base_model == id) {
                                 let mut turret_mat = pt_gui.model.turret_matrix(turret_idx);
-                                let offset = pt_gui.model.get_total_submodel_offset(id);
-                                turret_mat.append_translation_mut(&offset.into());
+                                let offset = if let Some(preview) = pt_gui.skin_preview.as_ref().filter(|preview| preview.enabled) {
+                                    turret_mat = preview.evaluator.submodel_transform(id) * turret_mat;
+                                    preview.evaluator.transform_submodel_point(id, Vec3d::ZERO)
+                                } else {
+                                    let offset = pt_gui.model.get_total_submodel_offset(id);
+                                    turret_mat.append_translation_mut(&offset.into());
+                                    offset
+                                };
                                 let vert_matrix: [[f32; 4]; 4] = (perspective_matrix * view_mat * turret_mat).into();
                                 let uniforms = glium::uniform! {
                                     vert_matrix: vert_matrix,
@@ -1614,16 +2371,20 @@ fn main() {
             }
         };
 
-        if let winit::event::Event::WindowEvent { event, .. } = event {
-            match event {
-                winit::event::WindowEvent::RedrawRequested => catch_redraw(),
-                winit::event::WindowEvent::CloseRequested => target.exit(),
-                _ => {}
+        match event {
+            winit::event::Event::WindowEvent { event, .. } => {
+                match event {
+                    winit::event::WindowEvent::RedrawRequested => catch_redraw(),
+                    winit::event::WindowEvent::CloseRequested => target.exit(),
+                    _ => {}
+                }
+                if egui.on_event(&window, &event).repaint {
+                    window.request_redraw();
+                }
             }
-
-            if egui.on_event(&window, &event).repaint {
-                window.request_redraw(); // TODO: ask egui if the events warrants a repaint instead
-            }
+            winit::event::Event::AboutToWait
+                if pt_gui.skin_preview.as_ref().is_some_and(|preview| preview.enabled && preview.playing) => window.request_redraw(),
+            _ => {}
         }
     });
     result.unwrap();
@@ -1681,6 +2442,88 @@ fn get_list_of_display_submodels(model: &Model, tree_selection: TreeValue, last_
 }
 
 impl PofToolsGui {
+    /// reverts a live-applied (but never history-pushed) gizmo drag, e.g. on Escape or ctrl+Z mid-drag
+    fn revert_gizmo_drag(&mut self, drag: &GizmoDrag) {
+        if let GizmoTarget::Submodel(id) = drag.target {
+            if id.0 as usize >= self.model.submodels.len() {
+                return;
+            }
+        }
+        match drag.mode {
+            GizmoMode::Translate => apply_gizmo_translation(&mut self.model, drag.target, -drag.accum_offset),
+            GizmoMode::Rotate | GizmoMode::Scale => {
+                if let (GizmoTarget::Submodel(id), Some(inv)) = (drag.target, drag.accum_mat.try_inverse()) {
+                    apply_world_transform(&mut self.model, id, &inv);
+                }
+            }
+        }
+        self.ui_state.refresh_properties_panel(&self.model);
+        self.ui_state.viewport_3d_dirty = true;
+    }
+
+    /// picks the displayed submodel whose mesh the mouse ray hits first, if any
+    fn ray_pick_submodel(&self, ray_a: Vec3d, ray_b: Vec3d) -> Option<SubmodelId> {
+        let displayed = get_list_of_display_submodels(&self.model, self.ui_state.tree_view_selection, self.ui_state.last_selected_smodel);
+        let preview = self.skin_preview.as_ref().filter(|preview| preview.enabled);
+        if self.show_bones && !self.model.skin.is_empty() {
+            let mut best = (0.05 * self.model.header.max_radius, None);
+            for (bone, parent_position, bone_position) in skin_bone_segments(&self.model, preview) {
+                let distance = line_segment_distance(ray_a, ray_b, parent_position, bone_position);
+                if distance < best.0 {
+                    best = (distance, Some(bone));
+                }
+            }
+            if best.1.is_some() {
+                return best.1;
+            }
+        }
+        let mut best_t = f32::INFINITY;
+        let mut best = None;
+        for submodel in self.model.submodels.iter() {
+            if !displayed[submodel.id] {
+                continue;
+            }
+            if !self.show_collision_proxies && properties_get_field(&submodel.properties, "$collide_invisible").is_some() {
+                continue;
+            }
+            // the same mesh->world matrix the renderer uses; test the ray in mesh-local space
+            let mat = if let Some(preview) = preview {
+                preview.evaluator.submodel_transform(submodel.id) * self.model.submodel_transform_matrix[submodel.id]
+            } else {
+                let mut mat = self.model.submodel_transform_matrix[submodel.id];
+                mat.append_translation_mut(&self.model.get_total_submodel_offset(submodel.id).into());
+                mat
+            };
+            let Some(inv) = mat.try_inverse() else { continue };
+            let local_a = &inv * ray_a;
+            let local_dir = (&inv * ray_b) - local_a;
+            let deformed = preview.and_then(|preview| {
+                self.model
+                    .skin
+                    .iter()
+                    .find(|section| section.mesh_submodel == submodel.id)
+                    .map(|section| preview.evaluator.deform_positions(&self.model.pof_model, section))
+            });
+            let vertices = pick_vertices(&submodel.bsp_data.verts, deformed.as_deref());
+            for (_, poly) in submodel.bsp_data.collision_tree.leaves() {
+                // fan-triangulate the polygon; an affine map preserves the ray parameter t,
+                // so hits are comparable across submodels
+                for i in 2..poly.verts.len() {
+                    let v0 = vertices[poly.verts[0].vertex_id.0 as usize];
+                    let v1 = vertices[poly.verts[i - 1].vertex_id.0 as usize];
+                    let v2 = vertices[poly.verts[i].vertex_id.0 as usize];
+                    if let Some(t) = ray_triangle_intersect(local_a, local_dir, v0, v1, v2) {
+                        if t < best_t {
+                            best_t = t;
+                            best = Some(submodel.id);
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
     fn get_hover_lollipop(&mut self, mouse_vec: Option<(Vec3d, Vec3d)>) -> Option<TreeValue> {
         let (camera_vec, mouse_vec) = mouse_vec?;
 
@@ -1752,7 +2595,10 @@ impl PofToolsGui {
             TreeValue::Turrets(_) => {
                 for (i, turret) in self.model.turrets.iter().enumerate() {
                     for (j, point) in turret.fire_points.iter().enumerate() {
-                        let point = *point + self.model.get_total_submodel_offset(turret.gun_model);
+                        let point = self.skin_preview.as_ref().filter(|preview| preview.enabled).map_or_else(
+                            || *point + self.model.get_total_submodel_offset(turret.gun_model),
+                            |preview| preview.evaluator.transform_submodel_point(turret.gun_model, *point),
+                        );
                         proximity_test(point, TreeValue::Turrets(TurretTreeValue::TurretPoint(i, j)));
                     }
                 }
@@ -1816,7 +2662,10 @@ impl PofToolsGui {
 
                 let radius = model.submodels[model_id].radius;
                 let size = 0.05 * radius;
-                let pos = model.get_total_submodel_offset(model_id);
+                let pos = self.skin_preview.as_ref().filter(|preview| preview.enabled).map_or_else(
+                    || model.get_total_submodel_offset(model_id),
+                    |preview| preview.evaluator.transform_submodel_point(model_id, Vec3d::ZERO),
+                );
 
                 let mut ball_origin = GlLollipopsBuilder::new(LOLLIPOP_SELECTED_POINT_COLOR);
                 // Origin lollipop (ball only)
@@ -2121,14 +2970,17 @@ impl PofToolsGui {
                 let size = 0.007 * model.header.max_radius;
 
                 const COLORS: [[f32; 4]; 3] = [LOLLIPOP_UNSELECTED_COLOR, LOLLIPOP_SELECTED_POINT_COLOR, LOLLIPOP_SELECTED_BANK_COLOR];
+                let preview = self.skin_preview.as_ref().filter(|preview| preview.enabled);
                 self.lollipops = build_lollipops(
                     &COLORS,
                     display,
                     model.turrets.iter().enumerate().flat_map(|(turret_idx, turret)| {
-                        let offset = self.model.get_total_submodel_offset(turret.gun_model);
                         turret.fire_points.iter().enumerate().map(move |(point_idx, fire_point)| {
-                            let position = *fire_point + offset;
-                            let normal = turret.normal.0 * size * 2.0;
+                            let position = preview.map_or_else(
+                                || *fire_point + model.get_total_submodel_offset(turret.gun_model),
+                                |preview| preview.evaluator.transform_submodel_point(turret.gun_model, *fire_point),
+                            );
+                            let normal = preview.map_or(turret.normal.0, |preview| preview.evaluator.transform_submodel_vector(turret.gun_model, turret.normal.0)) * size * 2.0;
                             let radius = if hover_lollipop == Some(TreeValue::Turrets(TurretTreeValue::TurretPoint(turret_idx, point_idx))) {
                                 size * 2.
                             } else {
@@ -2242,8 +3094,39 @@ impl PofToolsGui {
             _ => {}
         }
 
+        if self.show_bones && !model.skin.is_empty() {
+            let preview = self.skin_preview.as_ref().filter(|preview| preview.enabled);
+            let mut bones = GlLollipopsBuilder::new([0.2, 0.7, 1.0, 1.0]);
+            let radius = (model.header.max_radius * 0.003).max(0.002);
+            for (_, parent_position, bone_position) in skin_bone_segments(model, preview) {
+                bones.push(parent_position, bone_position - parent_position, radius);
+            }
+            self.lollipops.push(bones.finish(display));
+        }
+
         self.ui_state.viewport_3d_dirty = false;
     }
+}
+
+fn skin_bone_segments(model: &pof::Model, preview: Option<&SkinPreviewState>) -> Vec<(SubmodelId, Vec3d, Vec3d)> {
+    let skin_bones = model.skin_bones();
+    model
+        .submodels
+        .iter()
+        .filter(|submodel| skin_bones.contains(&submodel.id))
+        .filter_map(|bone| {
+            let parent = bone.parent?;
+            let parent_position = preview.map_or_else(
+                || model.get_total_submodel_offset(parent),
+                |preview| preview.evaluator.transform_submodel_point(parent, Vec3d::ZERO),
+            );
+            let bone_position = preview.map_or_else(
+                || model.get_total_submodel_offset(bone.id),
+                |preview| preview.evaluator.transform_submodel_point(bone.id, Vec3d::ZERO),
+            );
+            Some((bone.id, parent_position, bone_position))
+        })
+        .collect()
 }
 
 fn closest_approach(line_a: Vec3d, line_b: Vec3d, point: Vec3d) -> Vec3d {
@@ -2258,12 +3141,180 @@ fn closest_approach(line_a: Vec3d, line_b: Vec3d, point: Vec3d) -> Vec3d {
     (a2b * t) + line_a
 }
 
+fn line_segment_distance(line_a: Vec3d, line_b: Vec3d, segment_a: Vec3d, segment_b: Vec3d) -> f32 {
+    let axis = segment_b - segment_a;
+    let ray = line_b - line_a;
+    // Viewport resize can briefly collapse the pick ray; measure point-to-segment instead of producing NaN.
+    if ray.magnitude_squared() <= f32::EPSILON {
+        if axis.magnitude_squared() <= f32::EPSILON {
+            return (line_a - segment_a).magnitude();
+        }
+        let s = (line_a - segment_a).dot(&axis) / axis.magnitude_squared();
+        return (line_a - (segment_a + axis * s.clamp(0.0, 1.0))).magnitude();
+    }
+    if axis.magnitude_squared() <= f32::EPSILON {
+        return (closest_approach(line_a, line_b, segment_a) - segment_a).magnitude();
+    }
+    let s = axis_ray_param(segment_a, axis, line_a, line_b).unwrap_or(0.0).clamp(0.0, 1.0);
+    let point = segment_a + axis * s;
+    (closest_approach(line_a, line_b, point) - point).magnitude()
+}
+
+fn pick_vertices<'a>(bind: &'a [Vec3d], deformed: Option<&'a [Vec3d]>) -> &'a [Vec3d] {
+    deformed.unwrap_or(bind)
+}
+
+/// Möller–Trumbore ray/triangle intersection; returns the ray parameter t if the ray hits
+fn ray_triangle_intersect(origin: Vec3d, dir: Vec3d, v0: Vec3d, v1: Vec3d, v2: Vec3d) -> Option<f32> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let p = dir.cross(&e2);
+    let det = e1.dot(&p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let s = origin - v0;
+    let u = s.dot(&p) * inv_det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(&e1);
+    let v = dir.dot(&q) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(&q) * inv_det;
+    (t > 0.0).then_some(t)
+}
+
+/// the parameter s of the point on the line `center + s * axis` closest to the line through `ray_a`/`ray_b`,
+/// or None if the two lines are (near) parallel
+fn axis_ray_param(center: Vec3d, axis: Vec3d, ray_a: Vec3d, ray_b: Vec3d) -> Option<f32> {
+    let dir = ray_b - ray_a;
+    let w = center - ray_a;
+    let a = axis.magnitude_squared();
+    let b = axis.dot(&dir);
+    let c = dir.magnitude_squared();
+    let d = axis.dot(&w);
+    let e = dir.dot(&w);
+    let denom = a * c - b * b;
+    if denom.abs() < 1e-12 * a * c {
+        return None;
+    }
+    Some((b * e - c * d) / denom)
+}
+
+/// where the line through `ray_a`/`ray_b` hits the plane through `center` with normal `normal`,
+/// or None if they're (near) parallel
+fn ray_plane_intersect(center: Vec3d, normal: Vec3d, ray_a: Vec3d, ray_b: Vec3d) -> Option<Vec3d> {
+    let dir = ray_b - ray_a;
+    let denom = dir.dot(&normal);
+    if denom.abs() < 1e-9 * dir.magnitude() {
+        return None;
+    }
+    let t = (center - ray_a).dot(&normal) / denom;
+    Some(ray_a + dir * t)
+}
+
+/// scaling by `factor` along the unit axis `axis`: I + (factor - 1) * axis * axisᵀ
+fn axis_scaling(axis: Vec3d, factor: f32) -> TMat4<f32> {
+    let mut mat = glm::identity::<f32, 4>();
+    let f = factor - 1.0;
+    let axis = [axis.x, axis.y, axis.z];
+    for row in 0..3 {
+        for col in 0..3 {
+            mat[(row, col)] += f * axis[row] * axis[col];
+        }
+    }
+    mat
+}
+
+/// the gizmo mode that actually applies to a target: points have no orientation in POF,
+/// so they only ever translate
+fn effective_gizmo_mode(mode: GizmoMode, target: GizmoTarget) -> GizmoMode {
+    match target {
+        GizmoTarget::Submodel(_) => mode,
+        GizmoTarget::Point(_) => GizmoMode::Translate,
+    }
+}
+
+/// the gizmo's world-space center for a target, matching where the viewport draws it
+fn gizmo_center(model: &mut Model, target: GizmoTarget) -> Vec3d {
+    match target {
+        GizmoTarget::Submodel(id) => model.get_total_submodel_offset(id),
+        GizmoTarget::Point(tree_val) => {
+            let mut pos = *tree_val.get_position_ref(model).unwrap();
+            // turret fire points are stored relative to their gun submodel
+            if let TreeValue::Turrets(TurretTreeValue::TurretPoint(i, _)) = tree_val {
+                pos += model.get_total_submodel_offset(model.turrets[i].gun_model);
+            }
+            pos
+        }
+    }
+}
+
+/// moves a gizmo target by a world-space delta
+fn apply_gizmo_translation(model: &mut Model, target: GizmoTarget, delta: Vec3d) {
+    match target {
+        GizmoTarget::Submodel(id) => model.submodels[id].offset += delta,
+        GizmoTarget::Point(tree_val) => *tree_val.get_position_ref(model).unwrap() += delta,
+    }
+}
+
+/// the gizmo's world-space axes. World basis is the identity; Local basis (submodels only) is the
+/// submodel's accumulated staged rotation with scale removed (orthonormalized). The POF hierarchy
+/// itself stores translations only, so no parent rotations are involved.
+fn gizmo_axes(model: &Model, target: GizmoTarget, local: bool) -> [Vec3d; 3] {
+    let world = [Vec3d::new(1.0, 0.0, 0.0), Vec3d::new(0.0, 1.0, 0.0), Vec3d::new(0.0, 0.0, 1.0)];
+    let id = match target {
+        GizmoTarget::Submodel(id) if local => id,
+        _ => return world,
+    };
+    let mat = &model.submodel_transform_matrix[id];
+    let col = |i| Vec3d::new(mat[(0, i)], mat[(1, i)], mat[(2, i)]);
+    // Gram-Schmidt, falling back to the world basis if the staged matrix is degenerate
+    let x = col(0);
+    if x.magnitude() < 1e-6 {
+        return world;
+    }
+    let x = x.normalize();
+    let y = col(1) - x * col(1).dot(&x);
+    if y.magnitude() < 1e-6 {
+        return world;
+    }
+    let y = y.normalize();
+    let z = x.cross(&y);
+    // preserve the basis' handedness so Local axes match the displayed (possibly mirrored) mesh
+    let z = if col(2).dot(&z) < 0.0 { -z } else { z };
+    [x, y, z]
+}
+
+/// applies a world-space linear transform (about the submodel's origin) to a submodel's staged
+/// matrix by conjugating it into the mesh-local frame, propagating through `transform_submodel`.
+/// Returns false (doing nothing) if the staged matrix is singular.
+fn apply_world_transform(model: &mut Model, id: SubmodelId, world_mat: &TMat4<f32>) -> bool {
+    let staged = model.submodel_transform_matrix[id];
+    match staged.try_inverse() {
+        Some(inv) => {
+            transform_submodel(model, id, &(inv * world_mat * staged), false);
+            true
+        }
+        None => false,
+    }
+}
+
 const LOLLIPOP_UNSELECTED_COLOR: [f32; 4] = [0.3, 0.3, 0.3, 0.15];
 const LOLLIPOP_SELECTED_BANK_COLOR: [f32; 4] = [0.15, 0.15, 1.0, 0.15];
 const LOLLIPOP_SELECTED_POINT_COLOR: [f32; 4] = [1.0, 0.15, 0.15, 0.15];
 
 const UVEC_COLOR: [f32; 4] = [0.15, 0.15, 1.0, 0.15];
 const FVEC_COLOR: [f32; 4] = [0.15, 1.0, 0.15, 0.15];
+
+/// gizmo handle colors for the X/Y/Z axes
+const GIZMO_AXIS_COLORS: [[f32; 4]; 3] = [[0.9, 0.2, 0.2, 1.0], [0.2, 0.9, 0.2, 1.0], [0.25, 0.4, 1.0, 1.0]];
+/// hovered/dragged gizmo handle highlight
+const GIZMO_HOVER_COLOR: [f32; 4] = [1.0, 1.0, 0.2, 1.0];
 
 const LOLLIPOP_UNSELECTED_PATH_COLOR: [f32; 4] = [0.3, 0.3, 0.3, 0.005];
 const LOLLIPOP_SELECTED_PATH_COLOR: [f32; 4] = [0.15, 0.15, 1.0, 0.05];
@@ -2296,6 +3347,7 @@ struct Graphics {
     orient_billboards: [SrgbTexture2d; 6],
 
     default_material_shader: glium::Program,
+    heat_material_shader: glium::Program,
     textured_material_shader: glium::Program,
     flat_textured_material_shader: glium::Program,
     shield_shader: glium::Program,
@@ -2407,7 +3459,7 @@ impl Graphics {
                     write: false,
                     ..Default::default()
                 },
-                line_width: Some(2.0),
+                line_width: Some(1.0),
                 backface_culling: glium::draw_parameters::BackfaceCullingMode::CullingDisabled,
                 ..Default::default()
             },
@@ -2425,7 +3477,7 @@ impl Graphics {
                     write: false,
                     ..Default::default()
                 },
-                line_width: Some(2.0),
+                line_width: Some(1.0),
                 ..Default::default()
             },
             orient_billboards_params: glium::DrawParameters {
@@ -2446,6 +3498,7 @@ impl Graphics {
                 load_img(display, include_bytes!("ydown.png")),
             ],
             default_material_shader: shader!(DEFAULT_VERTEX_SHADER, DEFAULT_MAT_FRAGMENT_SHADER),
+            heat_material_shader: shader!(HEAT_VERTEX_SHADER, HEAT_FRAGMENT_SHADER),
             textured_material_shader: shader!(DEFAULT_VERTEX_SHADER, TEXTURED_FRAGMENT_SHADER),
             flat_textured_material_shader: shader!(NO_NORMS_VERTEX_SHADER, FLAT_TEXTURED_FRAGMENT_SHADER),
             shield_shader: shader!(DEFAULT_VERTEX_SHADER, SHIELD_FRAGMENT_SHADER),
@@ -2475,6 +3528,42 @@ void main() {
     v_uv = uv;
     v_normal = norm_matrix * normal;
     gl_Position = vert_matrix * vec4(position, 1.0);
+}
+"#;
+
+const HEAT_VERTEX_SHADER: &str = r#"
+#version 140
+
+in vec3 position;
+in vec3 normal;
+in float heat;
+
+out vec3 v_normal;
+out float v_heat;
+
+uniform mat4 vert_matrix;
+uniform mat3 norm_matrix;
+
+void main() {
+    v_normal = norm_matrix * normal;
+    v_heat = heat;
+    gl_Position = vert_matrix * vec4(position, 1.0);
+}
+"#;
+
+const HEAT_FRAGMENT_SHADER: &str = r#"
+#version 140
+
+in vec3 v_normal;
+in float v_heat;
+out vec4 color;
+uniform vec3 u_light;
+
+void main() {
+    float brightness = 0.35 + 0.65 * max(dot(normalize(v_normal), normalize(u_light)), 0.0);
+    vec3 cold = vec3(0.05, 0.1, 1.0);
+    vec3 hot = vec3(1.0, 0.05, 0.0);
+    color = vec4(mix(cold, hot, clamp(v_heat, 0.0, 1.0)) * brightness, 1.0);
 }
 "#;
 
@@ -2654,3 +3743,76 @@ void main() {
     color = lollipop_color;
 }
 "#;
+
+#[cfg(test)]
+mod gizmo_tests {
+    use super::*;
+
+    fn assert_close(a: Vec3d, b: Vec3d) {
+        assert!((a - b).magnitude() < 1e-4, "{:?} != {:?}", a, b);
+    }
+
+    #[test]
+    fn gizmo_math() {
+        // closest point on the X axis to a +Z ray passing through (5, 5, z) is at s = 5
+        let s = axis_ray_param(Vec3d::ZERO, Vec3d::new(1.0, 0.0, 0.0), Vec3d::new(5.0, 5.0, -10.0), Vec3d::new(5.0, 5.0, 10.0)).unwrap();
+        assert!((s - 5.0).abs() < 1e-4);
+        // parallel lines have no unique closest point
+        assert!(axis_ray_param(Vec3d::ZERO, Vec3d::new(0.0, 0.0, 1.0), Vec3d::new(5.0, 5.0, -10.0), Vec3d::new(5.0, 5.0, 10.0)).is_none());
+
+        // bone picking measures against the finite rendered segment, not its infinite axis
+        assert!(line_segment_distance(
+            Vec3d::new(0.5, 0.01, -1.0),
+            Vec3d::new(0.5, 0.01, 1.0),
+            Vec3d::ZERO,
+            Vec3d::new(1.0, 0.0, 0.0),
+        ) < 0.02);
+        assert!(line_segment_distance(
+            Vec3d::new(2.0, 0.0, -1.0),
+            Vec3d::new(2.0, 0.0, 1.0),
+            Vec3d::ZERO,
+            Vec3d::new(1.0, 0.0, 0.0),
+        ) > 0.9);
+        // Collapsed joints are rendered as points and remain selectable.
+        assert!(line_segment_distance(
+            Vec3d::new(0.0, 0.01, -1.0),
+            Vec3d::new(0.0, 0.01, 1.0),
+            Vec3d::ZERO,
+            Vec3d::ZERO,
+        ) < 0.02);
+        // A collapsed mouse ray can occur while the viewport is being resized.
+        let distance = line_segment_distance(
+            Vec3d::new(0.5, 0.01, 0.0),
+            Vec3d::new(0.5, 0.01, 0.0),
+            Vec3d::ZERO,
+            Vec3d::new(1.0, 0.0, 0.0),
+        );
+        assert!(distance.is_finite() && (distance - 0.01).abs() < 0.0001);
+
+        // ray through the plane z = 3 hits at the expected point
+        let hit = ray_plane_intersect(Vec3d::new(0.0, 0.0, 3.0), Vec3d::new(0.0, 0.0, 1.0), Vec3d::new(1.0, 2.0, -10.0), Vec3d::new(1.0, 2.0, 10.0))
+            .unwrap();
+        assert_close(hit, Vec3d::new(1.0, 2.0, 3.0));
+
+        // scaling by 2 along a diagonal axis only stretches the component along that axis
+        let mat = axis_scaling(Vec3d::new(1.0, 1.0, 0.0).normalize(), 3.0);
+        assert_close(&mat * Vec3d::new(1.0, 0.0, 0.0), Vec3d::new(2.0, 1.0, 0.0));
+        // scaling along X leaves Y/Z alone
+        let mat = axis_scaling(Vec3d::new(1.0, 0.0, 0.0), 2.0);
+        assert_close(&mat * Vec3d::new(1.0, 1.0, 1.0), Vec3d::new(2.0, 1.0, 1.0));
+
+        // a scale drag's total factor times its accumulated inverse steps returns to identity:
+        // apply 2.0 then step to total 0.5 (step 0.25), then invert the accumulated matrix
+        let axis = Vec3d::new(0.0, 1.0, 0.0);
+        let accum = axis_scaling(axis, 0.25) * axis_scaling(axis, 2.0);
+        let round_trip = accum.try_inverse().unwrap() * accum;
+        assert!((round_trip - glm::identity::<f32, 4>()).abs().max() < 1e-4);
+    }
+
+    #[test]
+    fn posed_mesh_picking_uses_deformed_vertices() {
+        let bind = [Vec3d::ZERO];
+        let deformed = [Vec3d::new(1.0, 2.0, 3.0)];
+        assert_eq!(pick_vertices(&bind, Some(&deformed)), &deformed);
+    }
+}

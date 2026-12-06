@@ -43,6 +43,6 @@ fn run_census(locations: impl IntoIterator<Item = String>, mut f: impl FnMut(&Pa
 fn main() {
     run_census(std::env::args().skip(1), |_path, model| {
         // TODO: insert interesting POF question here
-        println!("{} subobjects", model.sub_objects.len())
+        println!("{} submodels", model.submodels.len())
     });
 }

@@ -1,0 +1,4 @@
+# Exercises every optional importer feature against the Khronos RiggedSimple fixture.
+collision collision_root detail0 0 0 0 0.05 0 0 0 0.05 0 0 0 0.05
+attachment sensor Bone 0 0 0
+turret turret_test Bone.001 0 0 0 0 0 1

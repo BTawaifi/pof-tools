@@ -434,6 +434,45 @@ pub fn mat4_rotation_only(matrix: &TMat4<f32>) -> TMat4<f32> {
     TMat3::from_columns(&arr).to_homogeneous()
 }
 
+fn uniform_scale_only(matrix: &TMat4<f32>) -> Option<f32> {
+    let scale = matrix[(0, 0)];
+    let epsilon = 1e-6;
+    (scale.is_finite()
+        && scale > 0.0
+        && (matrix[(1, 1)] - scale).abs() <= epsilon
+        && (matrix[(2, 2)] - scale).abs() <= epsilon
+        && (0..3).all(|row| (0..3).all(|column| row == column || matrix[(row, column)].abs() <= epsilon))
+        && (0..3).all(|axis| matrix[(axis, 3)].abs() <= epsilon)
+        && (0..3).all(|axis| matrix[(3, axis)].abs() <= epsilon)
+        && (matrix[(3, 3)] - 1.0).abs() <= epsilon)
+        .then_some(scale)
+}
+
+fn transform_bbox(matrix: &TMat4<f32>, bbox: BoundingBox) -> BoundingBox {
+    BoundingBox::from_vectors(
+        [bbox.min.x, bbox.max.x]
+            .into_iter()
+            .flat_map(|x| [bbox.min.y, bbox.max.y].into_iter().map(move |y| (x, y)))
+            .flat_map(|(x, y)| [bbox.min.z, bbox.max.z].into_iter().map(move |z| matrix * Vec3d::new(x, y, z))),
+    )
+}
+
+fn max_linear_scale(matrix: &TMat4<f32>) -> f32 {
+    let columns = [
+        Vec3d::new(matrix[(0, 0)], matrix[(1, 0)], matrix[(2, 0)]),
+        Vec3d::new(matrix[(0, 1)], matrix[(1, 1)], matrix[(2, 1)]),
+        Vec3d::new(matrix[(0, 2)], matrix[(1, 2)], matrix[(2, 2)]),
+    ];
+    let orthogonal = [(0, 1), (0, 2), (1, 2)].into_iter().all(|(left, right)| {
+        columns[left].dot(&columns[right]).abs() <= 1e-5 * columns[left].magnitude().max(1.0) * columns[right].magnitude().max(1.0)
+    });
+    if orthogonal {
+        columns.into_iter().map(Vec3d::magnitude).fold(0.0, f32::max)
+    } else {
+        columns.into_iter().map(Vec3d::magnitude_squared).sum::<f32>().sqrt()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NormalVec3(pub Vec3d);
 
@@ -1502,7 +1541,7 @@ impl Submodel {
     }
 
     pub fn recalc_radius(&mut self) -> f32 {
-        let mut radius = 0.00001;
+        let mut radius = 0.0001;
 
         for vert in &self.bsp_data.verts {
             if vert.magnitude() > radius {
@@ -1869,8 +1908,81 @@ mk_versions! {
     V22_01(2201, "22.01"),
     /// Extended vertex and normal limits per submodel and file size optimizations
     V23_00(2300, "23.00"),
+    /// Added GPU skeletal skinning data (SKIN chunk). Listed before V23_01 on purpose:
+    /// LATEST is the last entry, and defaulting every saved model to 23.02 would make
+    /// engines without SKIN support warn on load. Skinned models opt in explicitly.
+    V23_02(2302, "23.02"),
     /// Added submodel translation support
     V23_01(2301, "23.01"),
+}
+
+/// Per-DEFPOINTS-vertex skinning influences. Bone indices are POF submodel ids.
+#[derive(Debug, Clone)]
+pub struct SkinVertex {
+    pub bone_indices: [SubmodelId; 4],
+    pub weights: [f32; 4],
+}
+
+/// Skin data for one mesh submodel; `vertices` must have exactly one entry per
+/// DEFPOINTS source vertex (BspData.verts order), never expanded polygon order.
+#[derive(Debug, Clone, Default)]
+pub struct SkinSection {
+    pub mesh_submodel: SubmodelId,
+    pub vertices: Vec<SkinVertex>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkinValidationError {
+    UnsupportedChunkVersion(u32),
+    InvalidMeshSubmodel(SubmodelId),
+    DuplicateSection(SubmodelId),
+    VertexCountMismatch {
+        mesh_submodel: SubmodelId,
+        actual: usize,
+        expected: usize,
+    },
+    InvalidBoneIndex {
+        mesh_submodel: SubmodelId,
+        vertex: usize,
+        bone: SubmodelId,
+    },
+    InvalidWeight {
+        mesh_submodel: SubmodelId,
+        vertex: usize,
+        slot: usize,
+        weight: f32,
+    },
+    InvalidWeightSum {
+        mesh_submodel: SubmodelId,
+        vertex: usize,
+        total: f32,
+    },
+}
+
+impl Display for SkinValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedChunkVersion(version) => write!(f, "unsupported SKIN chunk version {version}"),
+            Self::InvalidMeshSubmodel(id) => write!(f, "SKIN section references nonexistent submodel {}", id.0),
+            Self::DuplicateSection(id) => write!(f, "duplicate SKIN section for submodel {}", id.0),
+            Self::VertexCountMismatch { mesh_submodel, actual, expected } => {
+                write!(f, "SKIN section for submodel {} has {actual} vertices but the mesh has {expected}", mesh_submodel.0)
+            }
+            Self::InvalidBoneIndex { mesh_submodel, vertex, bone } => {
+                write!(f, "SKIN vertex {vertex} in submodel {} references nonexistent bone {}", mesh_submodel.0, bone.0)
+            }
+            Self::InvalidWeight { mesh_submodel, vertex, slot, weight } => {
+                write!(f, "SKIN vertex {vertex} in submodel {} has invalid weight {weight} in slot {slot}", mesh_submodel.0)
+            }
+            Self::InvalidWeightSum { mesh_submodel, vertex, total } => {
+                write!(f, "SKIN vertex {vertex} in submodel {} has clearly wrong weight total {total}", mesh_submodel.0)
+            }
+        }
+    }
+}
+
+pub fn validate_skin_chunk_version(version: u32) -> Result<(), SkinValidationError> {
+    (version == 1).then_some(()).ok_or(SkinValidationError::UnsupportedChunkVersion(version))
 }
 
 #[derive(Debug, Default)]
@@ -1892,6 +2004,7 @@ pub struct Model {
     pub docking_bays: Vec<Dock>,
     pub insignias: Vec<Insignia>,
     pub shield_data: Option<ShieldData>,
+    pub skin: Vec<SkinSection>,
 
     pub path_to_file: PathBuf,
     pub untextured_idx: Option<TextureId>,
@@ -1899,6 +2012,75 @@ pub struct Model {
     pub errors: BTreeSet<Error>,
 }
 impl Model {
+    /// Submodels that participate in a SKIN skeleton, including unweighted
+    /// ancestors between a weighted joint and its skinned mesh root.
+    pub fn skin_bones(&self) -> BTreeSet<SubmodelId> {
+        let mut bones = BTreeSet::new();
+        for section in &self.skin {
+            for vertex in &section.vertices {
+                for (&bone, &weight) in vertex.bone_indices.iter().zip(&vertex.weights) {
+                    // Invalid in-memory weights must not turn arbitrary submodels into UI-selectable bones.
+                    if !weight.is_finite() || weight <= 0.0 || bone == section.mesh_submodel {
+                        continue;
+                    }
+                    let mut current = Some(bone);
+                    let mut remaining = self.submodels.len();
+                    while let Some(id) = current.filter(|id| (id.0 as usize) < self.submodels.len()) {
+                        if id == section.mesh_submodel || remaining == 0 {
+                            break;
+                        }
+                        bones.insert(id);
+                        current = self.submodels[id].parent;
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        bones
+    }
+
+    pub fn validate_skin(&self) -> Result<(), SkinValidationError> {
+        use std::collections::HashSet;
+
+        if self.skin.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        for section in &self.skin {
+            if section.mesh_submodel.0 as usize >= self.submodels.len() {
+                return Err(SkinValidationError::InvalidMeshSubmodel(section.mesh_submodel));
+            }
+            if !seen.insert(section.mesh_submodel) {
+                return Err(SkinValidationError::DuplicateSection(section.mesh_submodel));
+            }
+            let expected = self.submodels[section.mesh_submodel].bsp_data.verts.len();
+            if section.vertices.len() != expected {
+                return Err(SkinValidationError::VertexCountMismatch {
+                    mesh_submodel: section.mesh_submodel,
+                    actual: section.vertices.len(),
+                    expected,
+                });
+            }
+            for (vertex, skin_vertex) in section.vertices.iter().enumerate() {
+                for (slot, weight) in skin_vertex.weights.iter().copied().enumerate() {
+                    if !weight.is_finite() || weight < 0.0 {
+                        return Err(SkinValidationError::InvalidWeight { mesh_submodel: section.mesh_submodel, vertex, slot, weight });
+                    }
+                }
+                let total: f32 = skin_vertex.weights.iter().sum();
+                if !total.is_finite() || total <= 0.0 {
+                    return Err(SkinValidationError::InvalidWeightSum { mesh_submodel: section.mesh_submodel, vertex, total });
+                }
+                for &bone in &skin_vertex.bone_indices {
+                    if bone.0 as usize >= self.submodels.len() {
+                        return Err(SkinValidationError::InvalidBoneIndex { mesh_submodel: section.mesh_submodel, vertex, bone });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // rechecks just one or all of the errors on the model
     pub fn recheck_errors(&mut self, error_to_check: Set<Error>) {
         if let Set::One(error) = error_to_check {
@@ -2316,6 +2498,47 @@ impl Model {
             }
         }
         None
+    }
+
+    /// Updates SKIN submodel ids before deleting an unreferenced submodel.
+    /// Returns false when deletion would remove the skinned mesh or a bone id.
+    pub fn skin_submodel_deletion_fixup(&mut self, deleted_id: SubmodelId) -> bool {
+        if self
+            .skin
+            .iter()
+            .any(|section| section.mesh_submodel == deleted_id || section.vertices.iter().any(|vertex| vertex.bone_indices.contains(&deleted_id)))
+        {
+            return false;
+        }
+        for section in &mut self.skin {
+            if section.mesh_submodel > deleted_id {
+                section.mesh_submodel.0 -= 1;
+            }
+            for vertex in &mut section.vertices {
+                for bone in &mut vertex.bone_indices {
+                    if *bone > deleted_id {
+                        bone.0 -= 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Reverses `skin_submodel_deletion_fixup` when a submodel is inserted.
+    pub fn skin_submodel_insertion_fixup(&mut self, inserted_id: SubmodelId) {
+        for section in &mut self.skin {
+            if section.mesh_submodel >= inserted_id {
+                section.mesh_submodel.0 += 1;
+            }
+            for vertex in &mut section.vertices {
+                for bone in &mut vertex.bone_indices {
+                    if *bone >= inserted_id {
+                        bone.0 += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// deletes a submodel without modifying other data structures, glow points, docking bays, etc
@@ -2800,6 +3023,11 @@ impl Model {
     }
 
     pub fn apply_transform(&mut self, matrix: &TMat4<f32>) {
+        let old_header_bbox = self.header.bbox;
+        let old_max_radius = self.header.max_radius;
+        let uniform_scale = uniform_scale_only(matrix);
+        let transformed_center_of_mass = matrix * self.header.center_of_mass;
+
         for i in 0..self.submodels.len() {
             // only apply to top-level submodels (no parent), apply_transform() will
             // recursively apply the proper transform to its children
@@ -2810,6 +3038,22 @@ impl Model {
 
         self.header.bbox = self.recalc_bbox();
         self.header.max_radius = self.recalc_radius();
+
+        if !old_header_bbox.is_inverted() {
+            self.header.bbox.expand_bbox(&transform_bbox(matrix, old_header_bbox));
+        }
+        let translation = (matrix * Vec3d::ZERO).magnitude();
+        self.header.max_radius = self.header.max_radius.max(old_max_radius * max_linear_scale(matrix) + translation);
+        self.header.center_of_mass = transformed_center_of_mass;
+
+        if let Some(scale) = uniform_scale {
+            self.header.mass *= scale.powi(3);
+            self.header.moment_of_inertia *= scale.powi(-5);
+            for (depth, radius) in &mut self.header.cross_sections {
+                *depth *= scale;
+                *radius *= scale;
+            }
+        }
 
         for path in &mut self.paths {
             path.apply_transform(&matrix);
@@ -2869,7 +3113,7 @@ impl Model {
         let no_trans_matrix = &matrix.append_translation(&(-translation));
 
         let submodel = &mut self.submodels[id];
-        submodel.radius = 0.0;
+        submodel.radius = 0.0001;
         for vert in &mut submodel.bsp_data.verts {
             *vert = no_trans_matrix * *vert;
             if !transform_offset {
@@ -3134,6 +3378,37 @@ impl Model {
         self.header.num_submodels = self.submodels.len() as u32;
     }
 
+    pub fn expand_bounds_for_submodel(&mut self, root: SubmodelId, submodel: SubmodelId) {
+        let Some(start) = self.submodels.0.get(submodel.0 as usize) else {
+            return;
+        };
+        let mut radius = start.radius;
+        let mut current = submodel;
+        for _ in 0..self.submodels.len() {
+            if current == root {
+                break;
+            }
+            let Some(node) = self.submodels.0.get(current.0 as usize) else {
+                return;
+            };
+            radius += node.offset.magnitude();
+            let Some(parent) = node.parent else {
+                return;
+            };
+            current = parent;
+        }
+        if current != root || !radius.is_finite() {
+            return;
+        }
+        self.header.max_radius = self.header.max_radius.max(radius);
+        self.header.bbox.min.x = self.header.bbox.min.x.min(-radius);
+        self.header.bbox.min.y = self.header.bbox.min.y.min(-radius);
+        self.header.bbox.min.z = self.header.bbox.min.z.min(-radius);
+        self.header.bbox.max.x = self.header.bbox.max.x.max(radius);
+        self.header.bbox.max.y = self.header.bbox.max.y.max(radius);
+        self.header.bbox.max.z = self.header.bbox.max.z.max(radius);
+    }
+
     pub fn make_orphan(&mut self, would_be_orphan: SubmodelId) {
         if let Some(parent_id) = self.submodels[would_be_orphan].parent {
             // maintain it's current relative position to the whole model
@@ -3217,6 +3492,239 @@ impl Model {
         let rvec = uvec.cross(&fvec);
         let mat = TMat3::from_columns(&[rvec, uvec, fvec]);
         mat.to_homogeneous()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_with_header_bounds() -> Model {
+        let mut model = Model::default();
+        let mut submodel = Submodel::default();
+        submodel.id = SubmodelId(0);
+        submodel.bsp_data.verts = vec![Vec3d::new(1.0, 2.0, 3.0)];
+        submodel.bsp_data.collision_tree = BspData::recalculate(&submodel.bsp_data.verts, std::iter::empty());
+        submodel.bbox = BoundingBox {
+            min: Vec3d::new(1.0, 2.0, 3.0),
+            max: Vec3d::new(1.0, 2.0, 3.0),
+        };
+        submodel.radius = 4.0;
+        model.submodels.0.push(submodel);
+        model.header.detail_levels = vec![SubmodelId(0)];
+        model.header.bbox = BoundingBox {
+            min: Vec3d::new(-10.0, -8.0, -6.0),
+            max: Vec3d::new(10.0, 8.0, 6.0),
+        };
+        model.header.max_radius = 20.0;
+        model.header.mass = 3.0;
+        model.header.center_of_mass = Vec3d::new(1.0, 2.0, 3.0);
+        model.header.moment_of_inertia = Mat3d::IDENTITY;
+        model.header.cross_sections = vec![(4.0, 5.0)];
+        model
+    }
+
+    #[test]
+    fn uniform_scale_preserves_conservative_bounds_and_scales_physics() {
+        let mut model = model_with_header_bounds();
+        model.apply_transform(&glm::scaling(&glm::vec3(2.0, 2.0, 2.0)));
+
+        assert_eq!(model.header.bbox.min, Vec3d::new(-20.0, -16.0, -12.0));
+        assert_eq!(model.header.bbox.max, Vec3d::new(20.0, 16.0, 12.0));
+        assert_eq!(model.header.max_radius, 40.0);
+        assert_eq!(model.header.mass, 24.0);
+        assert_eq!(model.header.center_of_mass, Vec3d::new(2.0, 4.0, 6.0));
+        assert_eq!(model.header.cross_sections, vec![(8.0, 10.0)]);
+        assert_eq!(model.header.moment_of_inertia.rvec, Vec3d::new(1.0 / 32.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn non_uniform_scale_does_not_apply_uniform_physics_scaling() {
+        let mut model = model_with_header_bounds();
+        model.apply_transform(&glm::scaling(&glm::vec3(2.0, 3.0, 4.0)));
+
+        assert_eq!(model.header.mass, 3.0);
+        assert_eq!(model.header.center_of_mass, Vec3d::new(2.0, 6.0, 12.0));
+        assert_eq!(model.header.cross_sections, vec![(4.0, 5.0)]);
+    }
+
+    #[test]
+    fn affine_transform_preserves_animation_envelope() {
+        let mut model = model_with_header_bounds();
+        let matrix = glm::translation(&glm::vec3(5.0, 0.0, 0.0)) * glm::rotation(std::f32::consts::FRAC_PI_2, &glm::vec3(0.0, 0.0, 1.0));
+        let old_corner = model.header.bbox.max;
+        let expected_corner = &matrix * old_corner;
+        model.apply_transform(&matrix);
+
+        assert!(model.header.bbox.contains(expected_corner));
+        assert!(model.header.max_radius >= 25.0);
+        assert!((model.header.center_of_mass - Vec3d::new(3.0, 1.0, 3.0)).magnitude() < 0.0001);
+        assert_eq!(model.header.mass, 3.0);
+        assert_eq!(model.header.moment_of_inertia.rvec, Mat3d::IDENTITY.rvec);
+        assert_eq!(model.header.moment_of_inertia.uvec, Mat3d::IDENTITY.uvec);
+        assert_eq!(model.header.moment_of_inertia.fvec, Mat3d::IDENTITY.fvec);
+    }
+
+    #[test]
+    fn submodel_bounds_include_hierarchy_reach() {
+        let mut model = model_with_header_bounds();
+        model.header.max_radius = 1.0;
+        let mut child = Submodel::default();
+        child.id = SubmodelId(1);
+        child.parent = Some(SubmodelId(0));
+        child.offset = Vec3d::new(20.0, 0.0, 0.0);
+        child.radius = 2.0;
+        model.submodels.0.push(child);
+
+        model.expand_bounds_for_submodel(SubmodelId(0), SubmodelId(1));
+
+        assert_eq!(model.header.max_radius, 22.0);
+        assert!(model.header.bbox.contains(Vec3d::new(22.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn submodel_bounds_reject_cyclic_parentage_without_hanging() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut model = model_with_header_bounds();
+            let mut child = Submodel::default();
+            child.id = SubmodelId(1);
+            child.parent = Some(SubmodelId(0));
+            model.submodels[SubmodelId(0)].parent = Some(SubmodelId(1));
+            model.submodels.0.push(child);
+            model.expand_bounds_for_submodel(SubmodelId(99), SubmodelId(1));
+            let _ = sender.send(model.header.max_radius);
+        });
+
+        assert!(receiver.recv_timeout(std::time::Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn submodel_bounds_fail_closed_for_orphan_and_non_finite_reach() {
+        let mut model = model_with_header_bounds();
+        let original = model.header.clone();
+        let mut child = Submodel::default();
+        child.id = SubmodelId(1);
+        child.offset = Vec3d::new(f32::INFINITY, 0.0, 0.0);
+        model.submodels.0.push(child);
+
+        model.expand_bounds_for_submodel(SubmodelId(0), SubmodelId(1));
+
+        assert_eq!(model.header.max_radius, original.max_radius);
+        assert_eq!(model.header.bbox, original.bbox);
+    }
+
+    #[test]
+    fn empty_submodels_keep_an_engine_valid_radius_after_transform() {
+        let mut model = Model::default();
+        model.submodels.0.push(Submodel { id: SubmodelId(0), ..Default::default() });
+        model.apply_transform(&glm::scaling(&glm::vec3(10.0, 10.0, 10.0)));
+        assert!(model.submodels[SubmodelId(0)].radius > 0.00001);
+        assert!(model.submodels[SubmodelId(0)].recalc_radius() > 0.00001);
+    }
+
+    #[test]
+    fn skin_submodel_fixups_block_references_and_round_trip_shifted_ids() {
+        let mut model = Model::default();
+        model.submodels.0 = (0..5).map(|id| Submodel { id: SubmodelId(id), ..Default::default() }).collect();
+        model.submodels[SubmodelId(2)].bsp_data.verts = vec![Vec3d::ZERO];
+        model.skin = vec![SkinSection {
+            mesh_submodel: SubmodelId(2),
+            vertices: vec![SkinVertex {
+                bone_indices: [SubmodelId(3), SubmodelId(4), SubmodelId(3), SubmodelId(2)],
+                weights: [0.5, 0.5, 0.0, 0.0],
+            }],
+        }];
+        assert_eq!(model.validate_skin(), Ok(()));
+
+        assert!(!model.skin_submodel_deletion_fixup(SubmodelId(2)));
+        assert!(!model.skin_submodel_deletion_fixup(SubmodelId(3)));
+        assert!(model.skin_submodel_deletion_fixup(SubmodelId(1)));
+        let deleted = model.delete_submodel_only(SubmodelId(1));
+        assert_eq!(model.skin[0].mesh_submodel, SubmodelId(1));
+        assert_eq!(model.skin[0].vertices[0].bone_indices, [SubmodelId(2), SubmodelId(3), SubmodelId(2), SubmodelId(1)]);
+        assert_eq!(model.validate_skin(), Ok(()));
+
+        model.skin_submodel_insertion_fixup(SubmodelId(1));
+        model.insert_submodel_only(deleted.0, deleted.1);
+        assert_eq!(model.skin[0].mesh_submodel, SubmodelId(2));
+        assert_eq!(model.skin[0].vertices[0].bone_indices, [SubmodelId(3), SubmodelId(4), SubmodelId(3), SubmodelId(2)]);
+        assert_eq!(model.validate_skin(), Ok(()));
+    }
+
+    #[test]
+    fn skin_bones_come_from_skin_ownership_not_empty_geometry() {
+        let mut model = Model::default();
+        model.submodels.0 = (0..4).map(|id| Submodel { id: SubmodelId(id), ..Default::default() }).collect();
+        model.submodels[SubmodelId(1)].parent = Some(SubmodelId(0));
+        model.submodels[SubmodelId(2)].parent = Some(SubmodelId(1));
+        model.submodels[SubmodelId(2)].bsp_data.verts.push(Vec3d::ZERO);
+        model.submodels[SubmodelId(3)].parent = Some(SubmodelId(0));
+        model.submodels[SubmodelId(0)].bsp_data.verts.push(Vec3d::ZERO);
+        model.skin = vec![SkinSection {
+            mesh_submodel: SubmodelId(0),
+            vertices: vec![SkinVertex {
+                bone_indices: [SubmodelId(2); 4],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            }],
+        }];
+
+        assert_eq!(model.skin_bones(), [SubmodelId(1), SubmodelId(2)].into_iter().collect());
+    }
+
+    #[test]
+    fn adversarial_skin_bones_ignore_non_finite_weights() {
+        let mut model = Model::default();
+        model.submodels.0 = vec![
+            Submodel { id: SubmodelId(0), ..Default::default() },
+            Submodel {
+                id: SubmodelId(1),
+                parent: Some(SubmodelId(0)),
+                ..Default::default()
+            },
+        ];
+        model.skin = vec![SkinSection {
+            mesh_submodel: SubmodelId(0),
+            vertices: vec![SkinVertex {
+                bone_indices: [SubmodelId(1); 4],
+                weights: [f32::NAN, 0.0, 0.0, 0.0],
+            }],
+        }];
+
+        assert!(model.skin_bones().is_empty());
+    }
+
+    #[test]
+    fn adversarial_skin_bones_bound_cycles_and_ignore_unknown_ids() {
+        let mut model = Model::default();
+        model.submodels.0 = vec![
+            Submodel { id: SubmodelId(0), ..Default::default() },
+            Submodel {
+                id: SubmodelId(1),
+                parent: Some(SubmodelId(2)),
+                ..Default::default()
+            },
+            Submodel {
+                id: SubmodelId(2),
+                parent: Some(SubmodelId(1)),
+                ..Default::default()
+            },
+        ];
+        model.skin = vec![SkinSection {
+            mesh_submodel: SubmodelId(0),
+            vertices: vec![
+                SkinVertex {
+                    bone_indices: [SubmodelId(1); 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SkinVertex {
+                    bone_indices: [SubmodelId(u32::MAX); 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+            ],
+        }];
+
+        assert_eq!(model.skin_bones(), [SubmodelId(1), SubmodelId(2)].into_iter().collect());
     }
 }
 

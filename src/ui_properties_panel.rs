@@ -11,7 +11,7 @@ use glium::glutin::surface::WindowSurface;
 use glium::Display;
 use nalgebra_glm::TMat4;
 use pof::{
-    Dock, Error, NormalVec3, Path, PathId, PathTarget, Set::*, SubmodelId, SubsysRotationAxis, SubsysRotationType, SubsysTranslationAxis,
+    CollisionShape, Dock, Error, NormalVec3, Path, PathId, PathTarget, Set::*, SubmodelId, SubsysRotationAxis, SubsysRotationType, SubsysTranslationAxis,
     SubsysTranslationType, Vec3d, Warning,
 };
 
@@ -27,6 +27,45 @@ const NON_BREAK_SPACE: char = '\u{00A0}';
 
 type UndoFunction = Box<dyn FnMut(&mut Model)>;
 type PathFunction<T> = Box<dyn FnMut(&mut Model) -> &mut T>;
+
+enum CollisionAction {
+    Add { parent: SubmodelId, shape: CollisionShape },
+    Replace { id: SubmodelId, shape: CollisionShape, dimensions: Vec3d },
+}
+
+// even though the header version of this actually modifies the mesh, this just modifies the transform matrix
+// used by both the properties panel transform window and the viewport gizmo
+pub fn transform_submodel(model: &mut Model, id: SubmodelId, matrix: &TMat4<f32>, transform_offset: bool) {
+    let no_trans_matrix = glm::set_row(matrix, 3, &glm::vec4(0.0, 0.0, 0.0, 1.0));
+    let rot_matrix = no_trans_matrix.normalize();
+
+    if !transform_offset {
+        model.submodel_transform_matrix[id] *= matrix;
+    } else {
+        model.submodel_transform_matrix[id] *= no_trans_matrix;
+    }
+
+    for turret in &mut model.turrets {
+        if id == turret.base_model {
+            for firepoint in &mut turret.fire_points {
+                *firepoint = &no_trans_matrix * *firepoint;
+            }
+            turret.normal.0 = &rot_matrix * turret.normal.0;
+        }
+    }
+
+    if let Some((mut uvec, mut fvec)) = model.submodels[id].uvec_fvec() {
+        uvec = &rot_matrix * uvec;
+        fvec = &rot_matrix * fvec;
+        pof::properties_update_field(&mut model.submodels[id].properties, "$uvec", &uvec.to_string());
+        pof::properties_update_field(&mut model.submodels[id].properties, "$fvec", &fvec.to_string());
+    }
+
+    let children: Vec<_> = model.submodels[id].children().copied().collect();
+    for child_id in children {
+        transform_submodel(model, child_id, &no_trans_matrix, true)
+    }
+}
 
 /// doesnt do much other than boxing, but the real benefit is to coerce arbitrary closure types into the type needed by the undo system
 pub fn path_func<T: 'static>(val: impl FnMut(&mut Model) -> &mut T + 'static) -> PathFunction<T> {
@@ -1115,6 +1154,8 @@ impl PofToolsGui {
     ) {
         let mut reload_textures = false;
         let mut merge_duplicate_textures = false;
+        let mut collision_action = None;
+        let mut parenting_changed = false;
 
         macro_rules! select_new_tree_val {
             ($x:expr) => {
@@ -1554,7 +1595,16 @@ impl PofToolsGui {
                                 ui.close_menu();
                             }
 
-                            if ui.button("Delete").clicked() {
+                            let skin_referenced = self.model.skin.iter().any(|section| {
+                                section.mesh_submodel == id
+                                    || section.vertices.iter().any(|vertex| vertex.bone_indices.contains(&id))
+                            });
+                            let delete = ui
+                                .add_enabled(!skin_referenced, egui::Button::new("Delete"))
+                                .on_disabled_hover_text("A skinned mesh or referenced bone cannot be deleted.");
+                            if delete.clicked() {
+                                let deleted_was_collision =
+                                    pof::properties_get_field(&self.model.submodels[id].properties, "$collide_invisible").is_some();
                                 let index = id.0 as usize;
                                 let deleted_id = id; // for clarity
 
@@ -1599,6 +1649,8 @@ impl PofToolsGui {
                                 let mut turrets = self.model.turrets.clone();
                                 let mut eye_points = self.model.eye_points.clone();
                                 let mut docking_bays = self.model.docking_bays.clone();
+
+                                assert!(self.model.skin_submodel_deletion_fixup(deleted_id));
 
                                 self.model.header.num_submodels -= 1;
                                 let mut removed_detail = false;
@@ -1667,11 +1719,13 @@ impl PofToolsGui {
                                     undo_func(move |model| {
                                         if !first_time {
                                             if undo {
+                                                model.skin_submodel_insertion_fixup(deleted_id);
                                                 model.insert_submodel_only(submodel.take().unwrap(), child_list_idx);
 
                                                 model.submodel_transform_matrix.insert(index, matrix.take().unwrap());
                                                 model.buffer_meshes.insert(index, buffer_mesh.take().unwrap());
                                             } else {
+                                                assert!(model.skin_submodel_deletion_fixup(deleted_id));
                                                 submodel = Some(model.delete_submodel_only(deleted_id).0);
 
                                                 matrix = Some(model.submodel_transform_matrix.remove(index));
@@ -1694,12 +1748,128 @@ impl PofToolsGui {
                                 selected_id = reset_id;
                                 self.ui_state.tree_view_selection = TreeValue::Submodels(SubmodelTreeValue::smodel(reset_id));
                                 self.ui_state.last_selected_smodel = reset_id;
+                                parenting_changed |= deleted_was_collision;
 
                                 ui.close_menu();
                             }
                         });
                     }
                 });
+
+                if let Some(id) = selected_id {
+                    let is_collision = pof::properties_get_field(&self.model.submodels[id].properties, "$collide_invisible").is_some();
+                    ui.separator();
+                    ui.heading("Collision Proxy");
+                    if is_collision {
+                        let mut shape = CollisionShape::detect(&self.model.submodels[id].bsp_data);
+                        let previous_shape = shape;
+                        egui::ComboBox::from_label("Shape").selected_text(format!("{shape:?}")).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut shape, CollisionShape::Box, "Box");
+                            ui.selectable_value(&mut shape, CollisionShape::Cylinder, "Cylinder");
+                        });
+                        let bbox = self.model.submodels[id].bbox;
+                        let mut dimensions = Vec3d::new(bbox.x_width().abs(), bbox.y_height().abs(), bbox.z_length().abs());
+                        let mut changed = shape != previous_shape;
+                        ui.horizontal(|ui| {
+                            ui.label(if shape == CollisionShape::Box { "Size X/Y/Z:" } else { "Diameter X/Y, height Z:" });
+                            changed |= ui.add(DragValue::new(&mut dimensions.x).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
+                            changed |= ui.add(DragValue::new(&mut dimensions.y).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
+                            changed |= ui.add(DragValue::new(&mut dimensions.z).speed(0.01).clamp_range(0.001..=f32::MAX)).changed();
+                        });
+                        if changed { collision_action = Some(CollisionAction::Replace { id, shape, dimensions }); }
+                        ui.label(RichText::new("Move with Offset. Parent to a bone to follow it, or to detail0 for model-space placement. Remove with Actions… → Delete, then File → Save.").weak());
+
+                        ui.separator();
+                        ui.label("Name:");
+                        let old_name = self.model.submodels[id].name.clone();
+                        if text_edit_single(
+                            ui,
+                            "collision proxy name".to_string(),
+                            &mut self.model,
+                            path_func(move |model| &mut model.submodels[id].name),
+                            undo_history,
+                        ).changed() {
+                            self.model.recheck_warnings(One(Warning::SubmodelNameTooLong(id)));
+                            self.model.recheck_errors(One(Error::UnnamedSubmodel(id)));
+                            self.model.recheck_errors(One(Error::DuplicateSubmodelName(old_name)));
+                            let new_name = self.model.submodels[id].name.clone();
+                            self.model.recheck_errors(One(Error::DuplicateSubmodelName(new_name)));
+                            self.model.recalc_semantic_name_links();
+                        }
+
+                        ui.label("Offset:");
+                        if model_value_widget!(
+                            format!("{} collision proxy offset", current_tree_selection),
+                            ui,
+                            false,
+                            Some(path_func(move |model| &mut model.submodels[id].offset)),
+                            offset_string
+                        ).changed() {
+                            self.ui_state.viewport_3d_dirty = true;
+                            if let Some(&root) = self.model.header.detail_levels.first() {
+                                self.model.expand_bounds_for_submodel(root, id);
+                            }
+                            parenting_changed = true;
+                        }
+
+                        let mut allowed_parents = Vec::new();
+                        if let Some(&detail0) = self.model.header.detail_levels.first() {
+                            allowed_parents.push(detail0);
+                        }
+                        allowed_parents.extend(self.model.skin_bones().into_iter().filter(|bone| *bone != id));
+                        if let Some(current) = self.model.submodels[id].parent {
+                            if !allowed_parents.contains(&current) {
+                                allowed_parents.push(current);
+                            }
+                        }
+                        if !allowed_parents.is_empty() {
+                            let mut parent_index = self.model.submodels[id].parent
+                                .and_then(|parent| allowed_parents.iter().position(|candidate| *candidate == parent))
+                                .unwrap_or(0);
+                            let parent_names = allowed_parents.iter().map(|parent| self.model.submodels[*parent].name.clone()).collect::<Vec<_>>();
+                            if let Some(new_index) = UiState::submodel_combo_box(ui, &parent_names, &mut parent_index, Some(()), "Parent", None, None) {
+                                let mut target_parent = Some(allowed_parents[new_index]);
+                                let mut previous_parent = self.model.submodels[id].parent;
+                                model_action(
+                                    undo_history,
+                                    &mut self.model,
+                                    undo_func(move |model| {
+                                        model.make_orphan(id);
+                                        if let Some(parent) = target_parent {
+                                            model.make_parent(parent, id);
+                                        }
+                                        swap(&mut target_parent, &mut previous_parent);
+                                    }),
+                                );
+                                let root = self.model.header.detail_levels[0];
+                                self.model.expand_bounds_for_submodel(root, id);
+                                parenting_changed = true;
+                            }
+                        }
+                        if let Some(CollisionAction::Replace { id, shape, dimensions }) = collision_action {
+                            self.replace_collision_proxy(display, id, shape, dimensions);
+                            self.ui_state.properties_panel_dirty = true;
+                        }
+                        if parenting_changed { self.rebuild_skin_preview(); }
+                        if self.ui_state.properties_panel_dirty {
+                            self.sanitize_ui_state();
+                            self.ui_state.refresh_properties_panel(&self.model);
+                            self.ui_state.properties_panel_dirty = false;
+                        }
+                        return;
+                    } else {
+                        let can_parent_proxy = self.model.header.detail_levels.first() == Some(&id) || self.model.skin_bones().contains(&id);
+                        if can_parent_proxy {
+                            ui.label("Add a proxy attached to this bone or detail0:");
+                            ui.horizontal(|ui| {
+                                if ui.button("Add Box").clicked() { collision_action = Some(CollisionAction::Add { parent: id, shape: CollisionShape::Box }); }
+                                if ui.button("Add Cylinder").clicked() { collision_action = Some(CollisionAction::Add { parent: id, shape: CollisionShape::Cylinder }); }
+                            });
+                        } else {
+                            ui.label(RichText::new("Select a skin bone or detail0 to add a collision proxy.").weak());
+                        }
+                    }
+                }
 
                 // Transform stuff (the button to do this is above) ===========================================
 
@@ -1724,40 +1894,6 @@ impl PofToolsGui {
 
                 if let Some(matrix) = UiState::show_transform_window(ctx, transform_window, Some(text)) {
                     if let Some(id) = selected_id {
-                        // even though the header version of this actually modifies the mesh, this just modifies the transform matrix
-                        // ideally this would allow it to be undoable, but that's still really complicated...
-                        pub fn transform_submodel(model: &mut Model, id: SubmodelId, matrix: &TMat4<f32>, transform_offset: bool) {
-                            let no_trans_matrix = glm::set_row(matrix, 3, &glm::vec4(0.0, 0.0, 0.0, 1.0));
-                            let rot_matrix = no_trans_matrix.normalize();
-
-                            if !transform_offset {
-                                model.submodel_transform_matrix[id] *= matrix;
-                            } else {
-                                model.submodel_transform_matrix[id] *= no_trans_matrix;
-                            }
-
-                            for turret in &mut model.turrets {
-                                if id == turret.base_model {
-                                    for firepoint in &mut turret.fire_points {
-                                        *firepoint = &no_trans_matrix * *firepoint;
-                                    }
-                                    turret.normal.0 = &rot_matrix * turret.normal.0;
-                                }
-                            }
-
-                            if let Some((mut uvec, mut fvec)) = model.submodels[id].uvec_fvec() {
-                                uvec = &rot_matrix * uvec;
-                                fvec = &rot_matrix * fvec;
-                                pof::properties_update_field(&mut model.submodels[id].properties, "$uvec", &uvec.to_string());
-                                pof::properties_update_field(&mut model.submodels[id].properties, "$fvec", &fvec.to_string());
-                            }
-
-                            let children: Vec<_> = model.submodels[id].children().copied().collect();
-                            for child_id in children {
-                                transform_submodel(model, child_id, &no_trans_matrix, true)
-                            }
-                        }
-
                         transform_submodel(&mut self.model, id, &matrix, false);
 
                         transform_window.open = false;
@@ -2104,24 +2240,30 @@ impl PofToolsGui {
 
                 if let Some(new_parent) = UiState::submodel_combo_box(ui, &submodel_names_list, &mut combo_idx, selected_id, "Parent", None, None) {
                     let id = selected_id.unwrap();
-                    let mut new_parent = if new_parent != 0 {
+                    let new_parent = if new_parent != 0 {
                         self.model.get_model_id_by_name(&submodel_names_list[new_parent])
                     } else {
                         None
                     };
 
+                    let mut target_parent = new_parent;
+                    let mut previous_parent = self.model.submodels[id].parent;
                     model_action(
                         undo_history,
                         &mut self.model,
                         undo_func(move |model| {
-                            let old_parent = model.submodels[id].parent;
                             model.make_orphan(id);
-                            if let Some(parent_id) = new_parent {
-                                new_parent = old_parent; // swap in the old value
+                            if let Some(parent_id) = target_parent {
                                 model.make_parent(parent_id, id);
                             }
+                            swap(&mut target_parent, &mut previous_parent);
                         }),
                     );
+                    if pof::properties_get_field(&self.model.submodels[id].properties, "$collide_invisible").is_some() {
+                        let root = self.model.header.detail_levels[0];
+                        self.model.expand_bounds_for_submodel(root, id);
+                    }
+                    parenting_changed = true;
                 }
 
                 // Properties edit ================================================================
@@ -3846,6 +3988,20 @@ impl PofToolsGui {
 
             self.ui_state.properties_panel_dirty = true;
         }
+
+        match collision_action {
+            Some(CollisionAction::Add { parent, shape }) => {
+                let id = self.add_collision_proxy(display, parent, shape);
+                self.ui_state.select_new_tree_val(TreeValue::Submodels(SubmodelTreeValue::Submodel(id)));
+                self.ui_state.properties_panel_dirty = true;
+            }
+            Some(CollisionAction::Replace { id, shape, dimensions }) => {
+                self.replace_collision_proxy(display, id, shape, dimensions);
+                self.ui_state.properties_panel_dirty = true;
+            }
+            None => {}
+        }
+        if parenting_changed { self.rebuild_skin_preview(); }
 
         if reload_textures {
             self.load_textures();

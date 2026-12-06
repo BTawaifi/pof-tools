@@ -374,6 +374,35 @@ fn write_submodels(w: &mut impl Write, chunk_name: &[u8; 4], submodels: &[Submod
     Ok(())
 }
 
+// SKIN chunk v1: u32 version, u32 section count, then per section
+// i32 mesh submodel id, u32 vertex count, and per DEFPOINTS source vertex
+// 4x u32 bone submodel index + 4x f32 weight (32-byte records).
+// Weights are normalized on write; unused slots are bone 0 / weight 0.
+fn write_skin_payload(w: &mut Vec<u8>, model: &Model) -> io::Result<()> {
+    let err = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+
+    model.validate_skin().map_err(|error| err(error.to_string()))?;
+
+    w.write_u32::<LE>(1)?; // SKIN version
+    w.write_u32::<LE>(model.skin.len() as u32)?;
+
+    for section in &model.skin {
+        let mesh_id = section.mesh_submodel;
+        w.write_i32::<LE>(mesh_id.0 as i32)?;
+        w.write_u32::<LE>(section.vertices.len() as u32)?;
+        for vert in &section.vertices {
+            let total: f32 = vert.weights.iter().sum();
+            for bone in &vert.bone_indices {
+                w.write_u32::<LE>(bone.0)?;
+            }
+            for weight in &vert.weights {
+                w.write_f32::<LE>(weight / total)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Model {
     pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
         // set the version to be using be all the serializers
@@ -423,6 +452,12 @@ impl Model {
             Ok(())
         })?;
         write_submodels(w, if self.version >= Version::V21_16 { b"OBJ2" } else { b"SOBJ" }, &self.submodels)?;
+        if !self.skin.is_empty() {
+            if self.version < Version::V23_02 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "SKIN data requires POF version 23.02 or later"));
+            }
+            write_chunk_raw(w, b"SKIN", |w| write_skin_payload(w, self))?;
+        }
         write_chunk_vec(w, b"TXTR", &self.textures)?;
         write_chunk_vec(w, b"PATH", &self.paths)?;
         write_chunk_vec(w, b"SPCL", &self.special_points)?;
@@ -1570,5 +1605,247 @@ impl Model {
             json::serialize::to_writer_pretty(writer, &builder.root)?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SkinSection, SkinVertex};
+
+    fn skinned_test_model() -> Model {
+        let mut model = Model::default();
+        model.header.num_submodels = 1;
+        let mut submodel = Submodel::default();
+        submodel.bsp_data.verts = vec![Vec3d::default(); 2];
+        model.submodels.0.push(submodel);
+        model.skin.push(SkinSection {
+            mesh_submodel: SubmodelId(0),
+            vertices: vec![
+                SkinVertex {
+                    bone_indices: [SubmodelId(0); 4],
+                    weights: [0.4, 0.4, 0.0, 0.0],
+                };
+                2
+            ],
+        });
+        model
+    }
+
+    #[test]
+    fn skin_payload_layout_and_normalization() {
+        let model = skinned_test_model();
+        let mut buf = vec![];
+        write_skin_payload(&mut buf, &model).unwrap();
+
+        // u32 version + u32 section count, i32 submodel + u32 vert count, 2 verts * 32 bytes
+        assert_eq!(buf.len(), 8 + 8 + 2 * 32);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 1);
+        // first vertex weights start after the two headers + 4 bone ids
+        let w0 = f32::from_le_bytes(buf[32..36].try_into().unwrap());
+        let w1 = f32::from_le_bytes(buf[36..40].try_into().unwrap());
+        assert_eq!([w0, w1], [0.5, 0.5]);
+    }
+
+    #[test]
+    fn skin_rejects_zero_weight_total() {
+        let mut model = skinned_test_model();
+        model.skin[0].vertices[0].weights = [0.0; 4];
+        assert!(write_skin_payload(&mut vec![], &model).is_err());
+    }
+
+    #[test]
+    fn skin_validation_rejects_malformed_sections_and_weights() {
+        let mut model = skinned_test_model();
+        model.skin.push(model.skin[0].clone());
+        assert!(matches!(model.validate_skin(), Err(crate::SkinValidationError::DuplicateSection(_))));
+
+        model.skin.truncate(1);
+        model.skin[0].vertices.pop();
+        assert!(matches!(model.validate_skin(), Err(crate::SkinValidationError::VertexCountMismatch { .. })));
+
+        model.skin[0].vertices.push(SkinVertex {
+            bone_indices: [SubmodelId(1), SubmodelId(0), SubmodelId(0), SubmodelId(0)],
+            weights: [0.5, 0.5, 0.0, 0.0],
+        });
+        assert!(matches!(model.validate_skin(), Err(crate::SkinValidationError::InvalidBoneIndex { .. })));
+
+        model.skin[0].vertices[0].weights[0] = f32::NAN;
+        assert!(matches!(model.validate_skin(), Err(crate::SkinValidationError::InvalidWeight { .. })));
+
+        model.skin[0].vertices[0].weights = [0.0; 4];
+        assert!(matches!(model.validate_skin(), Err(crate::SkinValidationError::InvalidWeightSum { .. })));
+    }
+
+    #[test]
+    fn skin_validation_rejects_unsupported_chunk_version() {
+        assert!(matches!(crate::validate_skin_chunk_version(2), Err(crate::SkinValidationError::UnsupportedChunkVersion(2))));
+    }
+
+    #[test]
+    fn skin_roundtrip() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_02;
+        let mut bytes = vec![];
+        model.write(&mut bytes).unwrap();
+
+        let parsed = crate::Parser::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        assert_eq!(parsed.skin.len(), 1);
+        let section = &parsed.skin[0];
+        assert_eq!(section.mesh_submodel, SubmodelId(0));
+        assert_eq!(section.vertices.len(), 2);
+        assert_eq!(section.vertices[0].bone_indices, [SubmodelId(0); 4]);
+        // weights are normalized on write
+        assert_eq!(section.vertices[0].weights, [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn skin_parser_accepts_and_normalizes_engine_compatible_weight_totals() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_02;
+        let mut bytes = vec![];
+        model.write(&mut bytes).unwrap();
+
+        let chunk = bytes.windows(4).position(|window| window == b"SKIN").unwrap();
+        let weights = chunk + 8 + 32;
+        bytes[weights..weights + 4].copy_from_slice(&0.2_f32.to_le_bytes());
+        bytes[weights + 4..weights + 8].copy_from_slice(&0.2_f32.to_le_bytes());
+
+        let parsed = crate::Parser::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        assert_eq!(parsed.skin[0].vertices[0].weights, [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn malformed_skin_chunk_falls_back_to_rigid_model_loading() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_02;
+        let mut bytes = vec![];
+        model.write(&mut bytes).unwrap();
+
+        let chunk = bytes.windows(4).position(|window| window == b"SKIN").unwrap();
+        let vertex_count = chunk + 8 + 12;
+        bytes[vertex_count..vertex_count + 4].copy_from_slice(&1_000_u32.to_le_bytes());
+
+        let parsed = crate::Parser::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        assert!(parsed.skin.is_empty());
+        assert_eq!(parsed.submodels.len(), 1);
+    }
+
+    #[test]
+    fn unsupported_or_duplicate_skin_chunks_fall_back_to_rigid_model_loading() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_02;
+        let mut bytes = vec![];
+        model.write(&mut bytes).unwrap();
+        let chunk = bytes.windows(4).position(|window| window == b"SKIN").unwrap();
+
+        let mut unsupported = bytes.clone();
+        unsupported[chunk + 8..chunk + 12].copy_from_slice(&2_u32.to_le_bytes());
+        let parsed = crate::Parser::new(std::io::Cursor::new(unsupported))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        assert!(parsed.skin.is_empty());
+
+        bytes.extend_from_within(chunk..);
+        let parsed = crate::Parser::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        assert!(parsed.skin.is_empty());
+    }
+
+    #[test]
+    fn adversarial_semantic_skin_corruption_falls_back_without_losing_the_model() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_02;
+        let mut valid = vec![];
+        model.write(&mut valid).unwrap();
+        let chunk = valid.windows(4).position(|window| window == b"SKIN").unwrap();
+
+        let corruptions = [
+            (chunk + 24, u32::MAX.to_le_bytes()),
+            (chunk + 40, f32::NAN.to_le_bytes()),
+            (chunk + 40, (-0.1_f32).to_le_bytes()),
+            (chunk + 40, 0.0_f32.to_le_bytes()),
+        ];
+        for (offset, value) in corruptions {
+            let mut bytes = valid.clone();
+            bytes[offset..offset + 4].copy_from_slice(&value);
+            if offset == chunk + 40 && value == 0.0_f32.to_le_bytes() {
+                bytes[offset + 4..offset + 8].copy_from_slice(&0.0_f32.to_le_bytes());
+            }
+            let parsed = crate::Parser::new(std::io::Cursor::new(bytes))
+                .unwrap()
+                .parse(Default::default())
+                .unwrap();
+            assert!(parsed.skin.is_empty());
+            assert_eq!(parsed.submodels.len(), 1);
+            assert_eq!(parsed.submodels[SubmodelId(0)].bsp_data.verts.len(), 2);
+        }
+    }
+
+    #[test]
+    fn adversarial_skin_parsing_is_idempotent_and_tolerates_trailing_payload_bytes() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_02;
+        let mut bytes = vec![];
+        model.write(&mut bytes).unwrap();
+        let chunk = bytes.windows(4).position(|window| window == b"SKIN").unwrap();
+        let old_len = i32::from_le_bytes(bytes[chunk + 4..chunk + 8].try_into().unwrap());
+        bytes[chunk + 4..chunk + 8].copy_from_slice(&(old_len + 4).to_le_bytes());
+        bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        let first = crate::Parser::new(std::io::Cursor::new(bytes.clone()))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        let second = crate::Parser::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .parse(Default::default())
+            .unwrap();
+        assert_eq!(first.skin[0].vertices[0].weights, second.skin[0].vertices[0].weights);
+        assert_eq!(first.skin[0].vertices[0].weights, [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn skin_requires_v23_02() {
+        let mut model = skinned_test_model();
+        model.version = Version::V23_01;
+        assert!(model.write(&mut vec![]).is_err());
+        model.version = Version::V23_02;
+        assert!(model.write(&mut vec![]).is_ok());
+    }
+
+    #[test]
+    fn every_legacy_version_round_trips_without_a_skin_chunk() {
+        Version::for_each(|version| {
+            if version == Version::V23_02 {
+                return;
+            }
+            let mut model = skinned_test_model();
+            model.skin.clear();
+            model.version = version;
+            let mut bytes = vec![];
+            model.write(&mut bytes).unwrap();
+            assert!(!bytes.windows(4).any(|window| window == b"SKIN"), "legacy version {version} gained a SKIN chunk");
+
+            let parsed = crate::Parser::new(std::io::Cursor::new(bytes))
+                .unwrap()
+                .parse(Default::default())
+                .unwrap();
+            assert_eq!(parsed.version, version);
+            assert!(parsed.skin.is_empty());
+        });
     }
 }

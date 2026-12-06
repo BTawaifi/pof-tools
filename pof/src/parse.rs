@@ -76,6 +76,9 @@ impl<R: Read + Seek> Parser<R> {
 
         let mut shield_tree_chunk = None;
         let mut debris_models = vec![];
+        let mut skin = vec![];
+        let mut skin_chunk_seen = false;
+        let mut skin_invalid = false;
 
         loop {
             let id = &match self.read_bytes() {
@@ -439,6 +442,36 @@ impl<R: Read + Seek> Parser<R> {
                         })?,
                     ))
                 }
+                b"SKIN" => {
+                    let chunk_len = usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative SKIN chunk length"))?;
+                    // Reject a hostile declared length before allocating or reading beyond the file.
+                    let payload_start = self.file.stream_position()?;
+                    let file_end = self.file.seek(SeekFrom::End(0))?;
+                    self.file.seek(SeekFrom::Start(payload_start))?;
+                    if chunk_len as u64 > file_end.saturating_sub(payload_start) {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "SKIN chunk exceeds remaining file length"));
+                    }
+                    let mut buffer = Vec::new();
+                    buffer
+                        .try_reserve_exact(chunk_len)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SKIN chunk is too large to allocate"))?;
+                    buffer.resize(chunk_len, 0);
+                    self.file.read_exact(&mut buffer)?;
+                    if skin_chunk_seen {
+                        warn!("Duplicate SKIN chunk discarded; loading model rigid");
+                        skin.clear();
+                        skin_invalid = true;
+                    } else {
+                        skin_chunk_seen = true;
+                        match parse_skin_payload(&buffer) {
+                            Ok(parsed) => skin = parsed,
+                            Err(error) => {
+                                warn!("Invalid SKIN chunk discarded; loading model rigid: {error}");
+                                skin_invalid = true;
+                            }
+                        }
+                    }
+                }
                 b"SLDC" | b"SLC2" => {
                     assert!(shield_tree_chunk.is_none());
                     assert_eq!(self.version >= Version::V22_00, id == b"SLC2");
@@ -520,12 +553,26 @@ impl<R: Read + Seek> Parser<R> {
             glow_banks: glow_banks.unwrap_or_default(),
             visual_center: visual_center.unwrap_or_default(),
             shield_data,
+            skin,
             path_to_file: path.canonicalize().unwrap_or(path),
             untextured_idx,
             warnings: Default::default(),
             errors: Default::default(),
         };
 
+        if !skin_invalid {
+            if let Err(error) = model.validate_skin() {
+                warn!("Invalid SKIN data discarded; loading model rigid: {error}");
+                model.skin.clear();
+            } else {
+                for vertex in model.skin.iter_mut().flat_map(|section| &mut section.vertices) {
+                    let total: f32 = vertex.weights.iter().sum();
+                    for weight in &mut vertex.weights {
+                        *weight /= total;
+                    }
+                }
+            }
+        }
         model.recalc_all_children_ids();
         model.sanitize_index_references();
         model.recheck_warnings(Set::All);
@@ -589,6 +636,37 @@ impl<R: Read + Seek> Parser<R> {
     fn read_f32(&mut self) -> io::Result<f32> {
         Ok(f32::from_le_bytes(self.read_bytes()?))
     }
+}
+
+fn parse_skin_payload(mut chunk: &[u8]) -> io::Result<Vec<SkinSection>> {
+    let version = chunk.read_u32::<LE>()?;
+    validate_skin_chunk_version(version).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let section_count = chunk.read_u32::<LE>()? as usize;
+    if section_count > chunk.len() / 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "SKIN section count exceeds chunk length"));
+    }
+    let mut sections = Vec::with_capacity(section_count);
+    for _ in 0..section_count {
+        let mesh_submodel = SubmodelId(chunk.read_u32::<LE>()?);
+        let vertex_count = chunk.read_u32::<LE>()? as usize;
+        if vertex_count > chunk.len() / 32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "SKIN vertex count exceeds chunk length"));
+        }
+        let mut vertices = Vec::with_capacity(vertex_count);
+        for _ in 0..vertex_count {
+            let mut bone_indices = [SubmodelId(0); 4];
+            for bone in &mut bone_indices {
+                *bone = SubmodelId(chunk.read_u32::<LE>()?);
+            }
+            let mut weights = [0.0; 4];
+            for weight in &mut weights {
+                *weight = chunk.read_f32::<LE>()?;
+            }
+            vertices.push(SkinVertex { bone_indices, weights });
+        }
+        sections.push(SkinSection { mesh_submodel, vertices });
+    }
+    Ok(sections)
 }
 
 fn read_i32(file: &mut impl Read) -> io::Result<i32> {
@@ -1679,7 +1757,53 @@ pub fn parse_gltf(path: std::path::PathBuf) -> Model {
         .default_scene()
         .unwrap_or_else(|| gltf.scenes().next().expect("no scene found in gltf file!"));
 
-    GltfContext { buffers }.parse_top_level_nodes(&mut model, scene.nodes());
+    let context = GltfContext { buffers };
+    context.parse_top_level_nodes(&mut model, scene.nodes());
+
+    // Many exporters wrap the actual mesh in transform-only scene nodes. Keep the
+    // existing top-level parser behavior, but recover the unambiguous single-mesh
+    // case so importers do not reject otherwise valid glTF files.
+    let mut recovered_nested_mesh = false;
+    if model.submodels.is_empty() {
+        let nodes = gltf.nodes().collect::<Vec<_>>();
+        let mesh_nodes = nodes.iter().filter(|node| node.mesh().is_some()).collect::<Vec<_>>();
+        if let [mesh_node] = mesh_nodes.as_slice() {
+            let mut parents = vec![None; nodes.len()];
+            for node in &nodes {
+                for child in node.children() {
+                    parents[child.index()] = Some(node.index());
+                }
+            }
+
+            let mut chain = vec![mesh_node.index()];
+            while let Some(parent) = parents[*chain.last().unwrap()] {
+                chain.push(parent);
+            }
+            let mut transform = chain.into_iter().rev().fold(Mat4x4::identity(), |transform, index| {
+                let local: Mat4x4 = nodes[index].transform().matrix().into();
+                transform * local
+            });
+            let zero = Vec3d::ZERO.into();
+            let center = transform.transform_point(&zero) - zero;
+            transform.append_translation_mut(&(-center));
+            let offset = Vec3d::from(center).from_coord(UpAxis::YUp);
+            let (vertices, normals, polygons) = context.parse_geometry(mesh_node, &transform);
+            if !polygons.is_empty() && !vertices.is_empty() && !normals.is_empty() {
+                push_submodel(&mut model.submodels, offset, None, mesh_node.name().unwrap_or("detail0"), false, vertices, normals, polygons);
+                recovered_nested_mesh = true;
+            }
+        }
+    }
+
+    if recovered_nested_mesh {
+        model.header.detail_levels.push(SubmodelId(0));
+        model.header.num_submodels = model.submodels.len() as u32;
+        model.untextured_idx = post_parse_fill_untextured_slot(&mut model.submodels, &mut model.textures);
+        model.header.max_radius = model.recalc_radius();
+        model.header.bbox = model.recalc_bbox();
+        model.header.mass = model.recalc_mass();
+        model.header.moment_of_inertia = model.recalc_moi().unwrap_or_default();
+    }
 
     // as in parse_dae - every imported index is whatever number the node name carried
     model.sanitize_index_references();
@@ -1730,4 +1854,45 @@ fn import_buffer_data(document: &gltf::Document, base: &std::path::Path, mut blo
         buffers.push(gltf::buffer::Data(data));
     }
     buffers
+}
+
+#[cfg(test)]
+mod adversarial_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct PanicOnPayload {
+        cursor: Cursor<Vec<u8>>,
+        payload_start: u64,
+    }
+
+    impl Read for PanicOnPayload {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let position = self.cursor.position();
+            assert!(position < self.payload_start, "parser tried to read a declared payload that is not present");
+            let available = (self.payload_start - position) as usize;
+            let count = buffer.len().min(available);
+            self.cursor.read(&mut buffer[..count])
+        }
+    }
+
+    impl Seek for PanicOnPayload {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.cursor.seek(position)
+        }
+    }
+
+    #[test]
+    fn adversarial_truncated_skin_is_rejected_before_payload_read() {
+        let mut bytes = b"PSPO".to_vec();
+        bytes.extend_from_slice(&(Version::V23_02 as i32).to_le_bytes());
+        bytes.extend_from_slice(b"SKIN");
+        bytes.extend_from_slice(&1024_i32.to_le_bytes());
+        let reader = PanicOnPayload { cursor: Cursor::new(bytes), payload_start: 16 };
+        let mut parser = Parser::new(reader).unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse(Default::default())));
+        assert!(result.is_ok(), "truncated SKIN must return an error without reading absent bytes");
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 }
